@@ -1,0 +1,121 @@
+#!/bin/bash
+# Sourced by every action script: action ids, static configuration, and the service's Redis instance.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id // empty')
+SERVICE_SLUG=$(echo "$CONTEXT" | jq -r '.service.slug // empty')
+ACTION_ID=$(echo "$CONTEXT" | jq -r '.id // empty')
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // empty')
+LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
+[ -n "$SERVICE_ID" ] || die "service id missing from the action context"
+
+# --- Static configuration ----------------------------------------------------
+# values.yaml wins over the worker environment: a value set there is a pin. The
+# file is flat (key: "value"), so grep reads it without adding yq to the image.
+VALUES_FILE="$SERVICE_PATH/values.yaml"
+yaml_value() {
+  grep -E "^$1:" "$VALUES_FILE" 2>/dev/null | head -1 |
+    sed -E "s/^$1:[[:space:]]*//; s/[[:space:]]*#.*$//; s/^[\"']//; s/[\"']$//" || true
+}
+
+RESOURCE_GROUP=$(yaml_value resource_group_name)
+RESOURCE_GROUP="${RESOURCE_GROUP:-${REDIS_RESOURCE_GROUP:-${RESOURCE_GROUP:-}}}"
+# Empty: the location of the resource group (resolved by the deployment module).
+LOCATION=$(yaml_value location)
+LOCATION="${LOCATION:-${REDIS_LOCATION:-}}"
+# A nullplatform Azure agent carries AZURE_*; the azurerm provider reads ARM_*.
+export ARM_CLIENT_ID="${ARM_CLIENT_ID:-${AZURE_CLIENT_ID:-}}"
+export ARM_CLIENT_SECRET="${ARM_CLIENT_SECRET:-${AZURE_CLIENT_SECRET:-}}"
+export ARM_TENANT_ID="${ARM_TENANT_ID:-${AZURE_TENANT_ID:-}}"
+SUBSCRIPTION_ID="${ARM_SUBSCRIPTION_ID:-${AZURE_SUBSCRIPTION_ID:-}}"
+export ARM_SUBSCRIPTION_ID="$SUBSCRIPTION_ID"
+
+[ -n "$RESOURCE_GROUP" ] || die "no resource group: set REDIS_RESOURCE_GROUP (or RESOURCE_GROUP) on the worker (README, Install)"
+[ -n "$SUBSCRIPTION_ID" ] || die "no Azure subscription: set AZURE_SUBSCRIPTION_ID or ARM_SUBSCRIPTION_ID on the worker"
+[[ "$RESOURCE_GROUP" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] || die "invalid resource group name '$RESOURCE_GROUP'"
+[[ "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid Azure subscription id '$SUBSCRIPTION_ID'"
+[ -z "$LOCATION" ] || [[ "$LOCATION" =~ ^[a-z0-9]{2,40}$ ]] || die "invalid Azure location '$LOCATION' (use the short name, e.g. eastus2)"
+
+# --- The stored service ------------------------------------------------------
+# On the service create, everything comes from the action parameters. Afterwards the
+# instance name and the create-only settings are read from the stored service only:
+# a caller passing other attributes in an action cannot point the worker at someone
+# else's Redis. Secret attributes (redis_access_key) do not travel in the
+# notification, so they are read from the API with --include-secret-attributes.
+IS_SERVICE_CREATE=false
+if [ "$ACTION_TYPE" = "create" ] && [ -z "$LINK_ID" ]; then
+  IS_SERVICE_CREATE=true
+fi
+
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  STORED='{}'
+else
+  # With an API key (the agent) the list needs an NRN, or it is rejected with 403.
+  SERVICE_NRN=$(np service read --id "$SERVICE_ID" --format json | jq -r '.entity_nrn // empty') ||
+    die "could not read service $SERVICE_ID"
+  [ -n "$SERVICE_NRN" ] || die "service $SERVICE_ID has no entity_nrn"
+  STORED_RAW=$(np service list --id "$SERVICE_ID" --nrn "$SERVICE_NRN" --include-secret-attributes --format json) ||
+    die "could not read the stored attributes of service $SERVICE_ID"
+  STORED=$(echo "$STORED_RAW" | jq -c '((.results? // .)[0].attributes) // {}' 2>/dev/null) ||
+    die "could not parse the stored attributes of service $SERVICE_ID"
+fi
+
+# A parameter of this action (flat or under .attributes), else the stored value.
+# Not `//` across the three: jq treats false as missing, so an explicit false would be lost.
+param() {
+  echo "$CONTEXT" | jq -c --arg k "$1" --argjson stored "$STORED" '
+    [.parameters[$k], .parameters.attributes[$k], $stored[$k]] | map(select(. != null)) | if length > 0 then .[0] else null end'
+}
+# A stored value only: for the settings fixed at creation.
+stored() {
+  echo "$STORED" | jq -c --arg k "$1" '.[$k]'
+}
+
+# np-<slug>-<first 8 alphanumerics of the service id>: the name ends up in the
+# hostname (<name>.<region>.redis.azure.net), so it must be unique, and it is fixed
+# for the life of the service. Derived from the service alone, so an action after a
+# create that failed before storing it still finds the instance that create made.
+slug_part=$(printf '%s' "$SERVICE_SLUG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-*//' | cut -c1-48 | sed 's/-*$//')
+id_part=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+DERIVED_NAME="np-${slug_part:+$slug_part-}$id_part"
+
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  REDIS_NAME="$DERIVED_NAME"
+  HIGH_AVAILABILITY=$(param high_availability_enabled | jq -r 'if . == null then true else . end')
+  CLUSTERING_POLICY=$(param clustering_policy | jq -r '. // "EnterpriseCluster"')
+else
+  REDIS_NAME=$(stored redis_name | jq -r --arg derived "$DERIVED_NAME" '. // $derived')
+  HIGH_AVAILABILITY=$(stored high_availability_enabled | jq -r 'if . == null then true else . end')
+  CLUSTERING_POLICY=$(stored clustering_policy | jq -r '. // "EnterpriseCluster"')
+fi
+
+SKU_NAME=$(param sku_name | jq -r '. // "Balanced_B0"')
+EVICTION_POLICY=$(param eviction_policy | jq -r '. // "VolatileLRU"')
+
+REDIS_ID="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Cache/redisEnterprise/$REDIS_NAME"
+
+export SERVICE_ID SERVICE_SLUG ACTION_ID ACTION_TYPE LINK_ID
+export RESOURCE_GROUP LOCATION SUBSCRIPTION_ID
+export REDIS_NAME REDIS_ID SKU_NAME EVICTION_POLICY HIGH_AVAILABILITY CLUSTERING_POLICY
+
+# Validates the instance name before it reaches tofu. The link and delete paths only need it to exist.
+validate_name() {
+  [[ "$REDIS_NAME" =~ ^[a-z0-9]([a-z0-9-]{0,58}[a-z0-9])?$ ]] && [[ "$REDIS_NAME" != *--* ]] ||
+    die "invalid Redis name '$REDIS_NAME'"
+}
+
+# The values the service spec offers; the spec enforces them in the UI, this guards the API.
+validate_settings() {
+  [[ "$SKU_NAME" =~ ^Balanced_B(0|1|3|5)$ ]] ||
+    die "sku_name must be Balanced_B0, Balanced_B1, Balanced_B3 or Balanced_B5, got '$SKU_NAME'"
+  [[ "$EVICTION_POLICY" =~ ^(AllKeysLFU|AllKeysLRU|AllKeysRandom|VolatileLRU|VolatileLFU|VolatileTTL|VolatileRandom|NoEviction)$ ]] ||
+    die "invalid eviction_policy '$EVICTION_POLICY'"
+  [[ "$HIGH_AVAILABILITY" =~ ^(true|false)$ ]] || die "high_availability_enabled must be a boolean, got '$HIGH_AVAILABILITY'"
+  [[ "$CLUSTERING_POLICY" =~ ^(EnterpriseCluster|OSSCluster)$ ]] ||
+    die "clustering_policy must be EnterpriseCluster or OSSCluster, got '$CLUSTERING_POLICY'"
+}

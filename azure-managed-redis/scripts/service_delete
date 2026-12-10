@@ -1,0 +1,32 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# delete: refuses while applications are linked, then destroys the Redis instance (and its data).
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+
+# REDIS_NAME is the stored one, or the derived one when a create failed before storing
+# it: the import below finds the instance that create may have left, and is a no-op
+# when there is none.
+validate_name
+
+"$SERVICE_PATH/scripts/assert_no_links"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg service_id "$SERVICE_ID" \
+  --arg name "$REDIS_NAME" \
+  --arg sku_name "$SKU_NAME" \
+  --argjson high_availability_enabled "$HIGH_AVAILABILITY" \
+  --arg clustering_policy "$CLUSTERING_POLICY" \
+  --arg eviction_policy "$EVICTION_POLICY" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    service_id: $service_id, name: $name, sku_name: $sku_name,
+    high_availability_enabled: $high_availability_enabled,
+    clustering_policy: $clustering_policy, eviction_policy: $eviction_policy}')
+
+run_tofu deployment "$SERVICE_ID/redis" destroy "$VARS" "azurerm_managed_redis.this=$REDIS_ID"
+echo "Deleted Redis instance $REDIS_NAME from $RESOURCE_GROUP"

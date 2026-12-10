@@ -1,0 +1,10 @@
+#!/bin/bash
+# unlink: nothing to delete in Azure. nullplatform removes the link's variables from the
+# application; the access key it had is the instance's, shared with every link, so it
+# stays valid until the key is regenerated (README, Links).
+set -euo pipefail
+
+LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
+: "${LINK_ID:?LINK_ID is required}"
+echo "Link $LINK_ID removed: its REDIS_* variables leave the application on its next deployment"
+echo "The shared access key is not revoked; regenerate it in Azure if this application must lose access now"

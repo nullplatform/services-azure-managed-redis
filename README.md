@@ -1,38 +1,163 @@
-# my-service
+# services-azure-managed-redis
 
-Template for new nullplatform `services-*` repositories: the CI every service repo needs and the minimal structure the agent runs. Everything specific to your service is yours to add.
+Nullplatform **dependency service** that creates an **Azure Managed Redis** instance in an existing resource
+group, with a public TLS endpoint and access key authentication. Each linked application receives the host,
+the port and the instance's access key as environment variables named `<SLUG>_REDIS_*`, where `<SLUG>` is the
+service's slug in upper case.
 
-## Start here
+## What it does
 
-1. Replace `my-service` everywhere with your service slug (directory, `Dockerfile`, `mise.toml`, specs, `.github/workflows/*`):
-   ```bash
-   git mv my-service <slug>
-   grep -rl my-service . --exclude-dir=.git | xargs perl -pi -e 's/my-service/<slug>/g'
-   ```
-   Then set the display name (`"name": "My Service"`) in `<slug>/specs/service-spec.json.tpl`, and its `selectors`
-   (`category`, `sub_category`, `provider`) there and in `<slug>/specs/links/*.json.tpl` — the template's `Other` / `Other` / `AWS`
-   is what the nullplatform catalog and the docs [Sample services](https://docs.nullplatform.com/docs/services/sample-services) page show.
-   Keep the repository named `services-<slug>`: the docs catalog finds sample repositories by that prefix once they
-   have a release. A one-line GitHub description is welcome (`gh repo edit nullplatform/<repo> --description "..."`).
-   The release is skipped, with a warning on the run, while any template placeholder is left.
-2. Add the **Public ECR** service to the application in nullplatform. It creates the ECR Public repository and the publisher role; then set the secret and variable in [Publishing](#publishing).
-3. Write your steps in `<slug>/scripts/` and wire them in `<slug>/workflows/*.yaml`; define attributes in `<slug>/specs/`.
-4. Merge to `main` with a `feat:` or `fix:` commit: release-please opens the release PR, and merging it publishes the image.
+| Capability | Notes |
+| :---- | :---- |
+| Instance | One Azure Managed Redis (`Microsoft.Cache/redisEnterprise`) per service, in the **Balanced** tier |
+| Size | `Balanced_B0` (default), `B1`, `B3` or `B5`. Can be raised after creation; a change Azure can only make by recreating the instance (for example a smaller size) is refused |
+| Eviction policy | Redis `maxmemory-policy`, default `VolatileLRU`. Editable |
+| High availability | On by default. Fixed after creation (changing it recreates the instance) |
+| Clustering policy | `EnterpriseCluster` (default: a single endpoint, any Redis client) or `OSSCluster` (cluster-aware clients). Fixed after creation |
+| Network | Public endpoint (`<name>.<region>.redis.azure.net`), **TLS only**. Managed Redis sets no minimum TLS version nor Redis version to choose |
+| Name | `np-<service slug>-<first 8 characters of the service id>`, fixed after creation |
+| Delete | Refused while applications are still linked; then deletes the instance **with its data** |
+| State | OpenTofu, in an Azure Storage container when configured (key `azure-managed-redis/<service id>/redis.tfstate`), on the worker's disk otherwise. Update and delete re-import the instance when the local state was lost |
+
+Creating an instance takes a while: 15 to 30 minutes is common, and the provider allows up to 45.
+
+## Links
+
+**Connect** (`unique`: one per application) hands the instance's connection to the application.
+nullplatform names each variable `<service slug>_<attribute>` in upper case, so a service `orders-cache`
+delivers `ORDERS_CACHE_REDIS_HOST`:
+
+| Variable | Value |
+| :---- | :---- |
+| `<SLUG>_REDIS_HOST` | `<name>.<region>.redis.azure.net` |
+| `<SLUG>_REDIS_PORT` | The database port (`10000`) |
+| `<SLUG>_REDIS_TLS` | `true`: connect with TLS (`rediss://`) |
+| `<SLUG>_REDIS_AUTH` | The instance's **primary access key**, as a secret variable |
+
+**The access key is shared.** Managed Redis keys belong to the instance, not to a link: every linked
+application gets the same key, and unlinking removes the variables but does not revoke it. To cut an
+application off at once, regenerate the key in Azure and run an update of the service, then a
+link-update of the remaining links, so they get the new key.
 
 ## Layout
 
 ```
-my-service/
+azure-managed-redis/
   entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
-  workflows/    one YAML per action: create, update, delete, link, link-update, unlink
-  scripts/      the steps the workflows run (example is a placeholder)
-  specs/        service-spec.json.tpl and links/connect.json.tpl
-  values.yaml   static configuration for the workflows
-Dockerfile      worker image on the shared worker-bridge base
+  workflows/    one YAML per action: create, update, delete, read, link, link-update, unlink
+  scripts/      one script per action; lib/context (configuration, the service's instance) and lib/tofu
+  deployment/   OpenTofu: the Azure Managed Redis instance
+  specs/        service-spec.json.tpl, links/connect.json.tpl and requirements/azure (the worker's Azure role)
+  publish/      publishes the service as the package np-azure-managed-redis (release workflow only)
+  values.yaml   static configuration, optional
+Dockerfile      worker image: worker-bridge + OpenTofu + this service
 mise.toml       run it on your machine as a package (`np package run`)
 ```
 
-A custom action slug `foo` runs `workflows/foo.yaml`.
+## Configuration
+
+The worker's environment, set by the organization when installing (see below):
+
+| Variable | Required | Purpose |
+| :---- | :---- | :---- |
+| `REDIS_RESOURCE_GROUP` | yes, or `RESOURCE_GROUP` | The existing resource group the instances are created in |
+| `REDIS_LOCATION` | no | Azure region (short name, e.g. `eastus2`); defaults to the resource group's |
+| `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID`, `ARM_SUBSCRIPTION_ID` | yes | The Azure identity. `AZURE_*` names, as a nullplatform Azure agent carries them, work too |
+| `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER` | no, but set them beyond a trial | Where the OpenTofu state lives. Without them it stays on the worker's disk and is lost with the pod |
+| `AZURE_TFSTATE_RESOURCE_GROUP` | no | Resource group of that storage account; defaults to `REDIS_RESOURCE_GROUP` |
+
+[`values.yaml`](./azure-managed-redis/values.yaml) can pin the resource group and the region; a value there
+wins over the environment.
+
+## Install in your organization
+
+The service is published as the package `np-azure-managed-redis` (specification "Azure Managed Redis"),
+visible to every organization. How installing a package works, how to upgrade and when to fork instead
+are in the [package installation guide](https://docs.nullplatform.com/docs/packages/install).
+
+Installing it touches two layers:
+
+| Layer | What | Module |
+| :---- | :---- | :---- |
+| infrastructure (Azure credentials) | The worker's role on the resource group and the tfstate container | [`azure-managed-redis/specs/requirements/azure`](./azure-managed-redis/specs/requirements/azure) |
+| nullplatform (nullplatform API key) | The installation of the package and the agent channel | tofu-modules' `service_package_installation` |
+
+Pick ONE release of this repository (the latest is on its
+[releases page](https://github.com/nullplatform/services-azure-managed-redis/releases)) and use its version in
+every `ref` and `package_version` below: the role is the one the worker of that same release needs.
+
+```hcl
+# ── infrastructure layer ─────────────────────────────────────────────
+# Run with an identity that can create roles and role assignments on the resource group
+# (Owner or User Access Administrator there).
+module "managed_redis_requirements" {
+  source = "git::https://github.com/nullplatform/services-azure-managed-redis.git//azure-managed-redis/specs/requirements/azure?ref=vX.Y.Z"
+
+  principal_id         = "<object id of the worker's service principal>" # not its client id
+  resource_group_id    = "<the resource group's id>"
+  tfstate_container_id = "<the tfstate container's Resource Manager id>" # null without Azure state
+}
+
+# ── agent ────────────────────────────────────────────────────────────
+# In tofu-modules' nullplatform/agent:
+  worker_orchestrated_packages = ["np-azure-managed-redis"]
+
+  worker = {
+    patches = [{
+      target = { package = "np-azure-managed-redis" }
+      merge = {
+        spec = {
+          containers = [{
+            name    = "worker"
+            envFrom = [{ secretRef = { name = "<agent-secret>" } }] # the ARM_* credentials
+            env = [
+              { name = "REDIS_RESOURCE_GROUP",          value = "<resource group>" },
+              { name = "AZURE_TFSTATE_STORAGE_ACCOUNT", value = "<tfstate account>" },
+              { name = "AZURE_TFSTATE_CONTAINER",       value = "<tfstate container>" },
+            ]
+          }]
+        }
+      }
+    }]
+  }
+
+# ── nullplatform layer ───────────────────────────────────────────────
+module "azure_managed_redis" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/service_package_installation?ref=v9.16.0"
+
+  nrn                  = var.nrn
+  package_slug         = "np-azure-managed-redis"
+  package_version      = "X.Y.Z" # a release of this repository, without the v
+  agent_tags_selectors = { cluster = "runtime" } # must match the agent's TAGS
+}
+```
+
+The `envFrom` is required: the agent module injects the Azure environment only into the `containers`
+package's worker, so any other package's worker starts with none of it.
+
+Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with
+`public.ecr.aws/nullplatform/*` in `worker.allowedRegistries`, an existing resource group, and the
+`Microsoft.Cache` resource provider registered in the subscription (the worker does not register it).
+
+### Azure permissions
+
+The [requirements module](./azure-managed-redis/specs/requirements/azure) grants the worker's identity, **on
+the resource group**, a custom role with exactly these (granting **Contributor** there by hand works too):
+
+- `Microsoft.Resources/subscriptions/resourceGroups/read` (the default region)
+- `Microsoft.Cache/redisEnterprise/*` (instances and their database, including `databases/listKeys/action`
+  to read the access key)
+- `Microsoft.Cache/locations/*/read` (status of the long-running operations)
+
+And `Storage Blob Data Contributor` on the tfstate container, when used.
+
+## Local testing
+
+The steps only need Azure credentials, so the service runs on your machine against a test resource group:
+export `ARM_*` (or `AZURE_*`) and `REDIS_RESOURCE_GROUP` in your shell and use `np package run` (below),
+which forwards them to the worker. Each push to a pull request also publishes
+`beta/agent-plugins/services/azure-managed-redis:test-<branch>-<sha>` (see [Image tags](#image-tags)) to try the
+change on an agent behind a channel no production workload selects.
 
 ## Run locally as a package
 
@@ -43,7 +168,7 @@ no publish. The two tasks in `mise.toml` are the whole contract with the CLI:
 
 | Command | Runs | Does |
 |---|---|---|
-| `np package build --image` | `mise run build:image` | Builds `my-service-worker:dev` |
+| `np package build --image` | `mise run build:image` | Builds `azure-managed-redis-worker:dev` |
 | `np package run` | `mise run run` | Builds the image, then starts the local agent |
 
 Prerequisites: **Docker** with host networking (Linux as is; on Docker Desktop
@@ -58,11 +183,11 @@ np package run --help                                                   # must l
 
 ```bash
 export NP_API_KEY=...
-eval "$(aws configure export-credentials --format env)"   # cloud credentials as variables
+export ARM_CLIENT_ID=... ARM_CLIENT_SECRET=... ARM_TENANT_ID=... ARM_SUBSCRIPTION_ID=... REDIS_RESOURCE_GROUP=...
 np package run --log-level DEBUG                          # Ctrl+C to stop
 ```
 
-The agent is tagged `package:my-service` and `local:<your user>`. It receives an
+The agent is tagged `package:azure-managed-redis` and `local:<your user>`. It receives an
 action only when the service's notification channel selects those tags, so
 point a channel at `local:<your user>` to route work to your machine.
 
@@ -80,7 +205,7 @@ pass `--no-forward-env` to forward nothing.
 |---|---|---|
 | `NP_API_KEY` | required | The key the agent registers with (`--api-key` also sets it) |
 | `NP_LOG_LEVEL` | `INFO` | Agent log level (`--log-level` also sets it) |
-| `NP_PACKAGE_SLUG` | `my-service` | The slug in the `package:<slug>` tag, when published under another slug |
+| `NP_PACKAGE_SLUG` | `azure-managed-redis` | The slug in the `package:<slug>` tag, when published under another slug |
 | `NP_LOCAL_USER` | `$USER` | The value of the `local:<user>` tag |
 | `NP_AGENT_IMAGE` | `controlplane-agent:latest` | The agent image; needs worker rules (0.11.1+) |
 
