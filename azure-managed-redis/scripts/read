@@ -1,0 +1,11 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# read: the stored state of the service, as the action results. Never the access key.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+
+RESULTS=$(echo "$STORED" | jq -c '{redis_name, redis_host, redis_port, sku_name, eviction_policy,
+  high_availability_enabled, clustering_policy, resource_group, location}')
+np service action update --results "$RESULTS" >/dev/null
+echo "$RESULTS"

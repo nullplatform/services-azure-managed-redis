@@ -1,0 +1,64 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# create / update: the Azure Managed Redis instance of this service, in the configured resource group.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+
+validate_name
+validate_settings
+echo "service=$SERVICE_ID action=$ACTION_TYPE redis=$REDIS_NAME sku=$SKU_NAME eviction=$EVICTION_POLICY ha=$HIGH_AVAILABILITY clustering=$CLUSTERING_POLICY resource_group=$RESOURCE_GROUP location=${LOCATION:-<resource group>}"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg location "$LOCATION" \
+  --arg service_id "$SERVICE_ID" \
+  --arg name "$REDIS_NAME" \
+  --arg sku_name "$SKU_NAME" \
+  --argjson high_availability_enabled "$HIGH_AVAILABILITY" \
+  --arg clustering_policy "$CLUSTERING_POLICY" \
+  --arg eviction_policy "$EVICTION_POLICY" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    location: (if $location == "" then null else $location end),
+    service_id: $service_id, name: $name, sku_name: $sku_name,
+    high_availability_enabled: $high_availability_enabled,
+    clustering_policy: $clustering_policy, eviction_policy: $eviction_policy}')
+
+# On update the instance already belongs to this service: re-import it if the state was
+# lost, and refuse any change Azure can only make by recreating it.
+IMPORTS=()
+if [ "$IS_SERVICE_CREATE" = "false" ]; then
+  IMPORTS+=("azurerm_managed_redis.this=$REDIS_ID")
+  export TOFU_FORBID_REPLACE=true
+fi
+
+# Creating an instance takes a while (Azure reports 15 to 30 minutes is common).
+run_tofu deployment "$SERVICE_ID/redis" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
+
+HOSTNAME_OUT=$(tofu -chdir="$TOFU_WORK_DIR" output -raw hostname)
+PORT_OUT=$(tofu -chdir="$TOFU_WORK_DIR" output -raw port)
+LOCATION_OUT=$(tofu -chdir="$TOFU_WORK_DIR" output -raw location)
+ACCESS_KEY=$(tofu -chdir="$TOFU_WORK_DIR" output -raw primary_access_key)
+[ -n "$HOSTNAME_OUT" ] && [ -n "$PORT_OUT" ] || die "the instance has no hostname or port"
+[ -n "$ACCESS_KEY" ] || die "the instance has no access key; is access key authentication enabled?"
+
+ATTRIBUTES=$(jq -n \
+  --arg sku_name "$SKU_NAME" \
+  --arg eviction_policy "$EVICTION_POLICY" \
+  --argjson high_availability_enabled "$HIGH_AVAILABILITY" \
+  --arg clustering_policy "$CLUSTERING_POLICY" \
+  --arg redis_name "$REDIS_NAME" \
+  --arg redis_host "$HOSTNAME_OUT" \
+  --argjson redis_port "$PORT_OUT" \
+  --arg redis_access_key "$ACCESS_KEY" \
+  --arg resource_group "$RESOURCE_GROUP" \
+  --arg location "$LOCATION_OUT" \
+  '{sku_name: $sku_name, eviction_policy: $eviction_policy,
+    high_availability_enabled: $high_availability_enabled, clustering_policy: $clustering_policy,
+    redis_name: $redis_name, redis_host: $redis_host, redis_port: $redis_port,
+    redis_access_key: $redis_access_key, resource_group: $resource_group, location: $location}')
+np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
+echo "Service attributes stored: $REDIS_NAME at $HOSTNAME_OUT:$PORT_OUT ($SKU_NAME, $LOCATION_OUT), access key ****"
