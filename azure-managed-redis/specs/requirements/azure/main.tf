@@ -45,8 +45,10 @@ resource "azurerm_role_definition" "managed_redis" {
 resource "azurerm_role_assignment" "managed_redis" {
   scope              = var.resource_group_id
   role_definition_id = azurerm_role_definition.managed_redis.role_definition_resource_id
-  principal_id       = var.principal_id
+  principal_id       = local.principal_id
   principal_type     = var.principal_type
+
+  depends_on = [terraform_data.identity_choice]
 }
 
 resource "azurerm_role_assignment" "tfstate" {
@@ -54,6 +56,8 @@ resource "azurerm_role_assignment" "tfstate" {
 
   scope                = var.tfstate_container_id
   role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = var.principal_id
+  principal_id         = local.principal_id
   principal_type       = var.principal_type
+
+  depends_on = [terraform_data.identity_choice]
 }

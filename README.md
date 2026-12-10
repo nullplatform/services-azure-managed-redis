@@ -62,7 +62,9 @@ The worker's environment, set by the organization when installing (see below):
 | :---- | :---- | :---- |
 | `REDIS_RESOURCE_GROUP` | yes, or `RESOURCE_GROUP` | The existing resource group the instances are created in |
 | `REDIS_LOCATION` | no | Azure region (short name, e.g. `eastus2`); defaults to the resource group's |
-| `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID`, `ARM_SUBSCRIPTION_ID` | yes | The Azure identity. `AZURE_*` names, as a nullplatform Azure agent carries them, work too |
+| `AZURE_SUBSCRIPTION_ID` | yes, or `ARM_SUBSCRIPTION_ID` | The subscription. The workload identity webhook does not set it |
+| `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` | workload identity (recommended) | Set by the AKS workload identity webhook when the worker runs with a federated ServiceAccount; nothing to configure by hand. See [Azure identity](#azure-identity) |
+| `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID` | client secret, instead | A service principal (`AZURE_*` names work too). Used only when there is no federated token |
 | `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER` | no, but set them beyond a trial | Where the OpenTofu state lives. Without them it stays on the worker's disk and is lost with the pod |
 | `AZURE_TFSTATE_RESOURCE_GROUP` | no | Resource group of that storage account; defaults to `REDIS_RESOURCE_GROUP` |
 
@@ -88,19 +90,30 @@ every `ref` and `package_version` below: the role is the one the worker of that 
 
 ```hcl
 # ── infrastructure layer ─────────────────────────────────────────────
-# Run with an identity that can create roles and role assignments on the resource group
-# (Owner or User Access Administrator there).
+# Run with an identity that can create role definitions and role assignments on the resource group (Owner
+# or User Access Administrator there) and, with workload_identity, managed identities in the
+# identity's resource group (Managed Identity Contributor there).
 module "managed_redis_requirements" {
   source = "git::https://github.com/nullplatform/services-azure-managed-redis.git//azure-managed-redis/specs/requirements/azure?ref=vX.Y.Z"
 
-  principal_id         = "<object id of the worker's service principal>" # not its client id
+  # The worker's identity for AKS Workload Identity, created here (see "Azure identity").
+  # For an identity managed elsewhere, set principal_id = "<its object id>" instead.
+  workload_identity = {
+    resource_group_name  = "<resource group of the identity>"
+    location             = "<region>"
+    oidc_issuer_url      = "<the AKS cluster's oidc_issuer_url>"
+    kubernetes_namespace = "<the agent's worker namespace>"
+  }
+
   resource_group_id    = "<the resource group's id>"
   tfstate_container_id = "<the tfstate container's Resource Manager id>" # null without Azure state
 }
 
 # ── agent ────────────────────────────────────────────────────────────
-# In tofu-modules' nullplatform/agent:
-  worker_orchestrated_packages = ["np-azure-managed-redis"]
+# In tofu-modules' nullplatform/agent (v9.28.0 or later): the worker runs with its own
+# ServiceAccount, federated with the managed identity; the module labels the pod for
+# workload identity. The package must NOT also be in worker_orchestrated_packages.
+  worker_service_accounts = [module.managed_redis_requirements.worker_service_account]
 
   worker = {
     patches = [{
@@ -108,9 +121,9 @@ module "managed_redis_requirements" {
       merge = {
         spec = {
           containers = [{
-            name    = "worker"
-            envFrom = [{ secretRef = { name = "<agent-secret>" } }] # the ARM_* credentials
+            name = "worker"
             env = [
+              { name = "AZURE_SUBSCRIPTION_ID",         value = "<subscription id>" },
               { name = "REDIS_RESOURCE_GROUP",          value = "<resource group>" },
               { name = "AZURE_TFSTATE_STORAGE_ACCOUNT", value = "<tfstate account>" },
               { name = "AZURE_TFSTATE_CONTAINER",       value = "<tfstate container>" },
@@ -132,12 +145,37 @@ module "azure_managed_redis" {
 }
 ```
 
-The `envFrom` is required: the agent module injects the Azure environment only into the `containers`
-package's worker, so any other package's worker starts with none of it.
+No secret reaches the worker: the workload identity webhook projects a token for the ServiceAccount, and
+the service signs in with it (OpenTofu's `use_oidc`), for the Azure resources and for the state alike. To
+use a client secret instead, keep the package in `worker_orchestrated_packages` and add
+`envFrom = [{ secretRef = { name = "<secret with ARM_CLIENT_ID, ARM_CLIENT_SECRET, ARM_TENANT_ID>" } }]`
+to the `worker` container of the patch.
 
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with
 `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries`, an existing resource group, and the
 `Microsoft.Cache` resource provider registered in the subscription (the worker does not register it).
+
+### Azure identity
+
+The worker authenticates with **AKS Workload Identity**: no client secret exists to store or rotate. With
+`workload_identity` set, the [requirements module](./azure-managed-redis/specs/requirements/azure) creates:
+
+- a user-assigned managed identity (`id-np-worker-azure-managed-redis` by default), which gets the roles below;
+- its federated credential for `system:serviceaccount:<kubernetes_namespace>:np-worker-azure-managed-redis`, the ServiceAccount the
+  worker runs as;
+- the output `worker_service_account`, the `worker_service_accounts` entry of the agent: the agent module
+  creates that ServiceAccount, annotated with the identity's client id, and labels the worker pod with
+  `azure.workload.identity/use: "true"`.
+
+The cluster needs its OIDC issuer and workload identity on (`oidc_issuer_enabled` and
+`workload_identity_enabled` of `azurerm_kubernetes_cluster`). If the namespace or the ServiceAccount name
+do not match the pod's, the sign-in fails with `AADSTS70021` (no matching federated identity record): the
+module and the agent take the name from the same output, so only `kubernetes_namespace` must be right.
+
+How the service picks the identity, in `scripts/lib/context`: when `AZURE_FEDERATED_TOKEN_FILE` is set it
+uses workload identity, with the webhook's `AZURE_CLIENT_ID` and `AZURE_TENANT_ID`, and ignores any client
+secret in the environment; otherwise it needs `ARM_CLIENT_SECRET` (or `AZURE_CLIENT_SECRET`). The OpenTofu
+state is read through Entra ID too (`use_azuread_auth`), so the identity needs no storage account keys.
 
 ### Azure permissions
 
