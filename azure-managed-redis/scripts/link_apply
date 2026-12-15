@@ -1,11 +1,13 @@
 #!/bin/bash
 # shellcheck source-path=SCRIPTDIR
 # link / link-update: hands the instance's connection to the linked application through the
-# link's exported attributes. nullplatform injects <SLUG>_REDIS_HOST, _PORT, _TLS and the
-# secret _AUTH, and removes them on unlink.
+# link's exported attributes. nullplatform sets <SLUG>_REDIS_HOST, _PORT, _TLS and
+# _AUTH_MODE, and removes them on unlink. Then, by the authentication chosen when linking:
 #
-# Every application gets the instance's primary access key: Managed Redis keys belong
-# to the instance, not to a link, so unlinking does not revoke it (README, Links).
+# - access_key: the secret _AUTH, the instance's primary access key. Managed Redis keys
+#   belong to the instance, not to a link, so unlinking does not revoke it (README, Links).
+# - entra_id: _USER, the object id of the application's managed identity, which this link
+#   grants data access on the instance (README, Entra ID). No secret is handed over.
 set -euo pipefail
 # shellcheck source=lib/context
 source "$SERVICE_PATH/scripts/lib/context"
@@ -14,14 +16,63 @@ source "$SERVICE_PATH/scripts/lib/context"
 
 REDIS_HOST=$(echo "$STORED" | jq -r '.redis_host // empty')
 REDIS_PORT=$(echo "$STORED" | jq -r '.redis_port // empty')
-REDIS_AUTH=$(echo "$STORED" | jq -r '.redis_access_key // empty')
 [ -n "$REDIS_HOST" ] && [ -n "$REDIS_PORT" ] || die "the service has no redis_host yet; wait for its creation to finish"
-[ -n "$REDIS_AUTH" ] || die "the service has no access key stored; run an update of the service to store it again"
+
+# Chosen on the link's create; a link-update keeps the stored one, so a link never moves
+# between an access key and an identity grant. Links made before the setting use the key.
+if [ "$ACTION_TYPE" = "create" ]; then
+  LINK_AUTHENTICATION=$(echo "$CONTEXT" | jq -r \
+    '.parameters.authentication // .parameters.attributes.authentication // .link.attributes.authentication // "access_key"')
+else
+  LINK_AUTHENTICATION=$(echo "$CONTEXT" | jq -r '.link.attributes |
+    .authentication // .redis_auth_mode // (if (.redis_identity // "") != "" then "entra_id" else "access_key" end)')
+fi
+[[ "$LINK_AUTHENTICATION" =~ ^(access_key|entra_id)$ ]] ||
+  die "authentication must be access_key or entra_id, got '$LINK_AUTHENTICATION'"
+
+if [ "$LINK_AUTHENTICATION" = "access_key" ]; then
+  REDIS_AUTH=$(echo "$STORED" | jq -r '.redis_access_key // empty')
+  [ -n "$REDIS_AUTH" ] || die "the service has no access key stored; run an update of the service to store it again"
+
+  ATTRS=$(jq -n \
+    --arg host "$REDIS_HOST" \
+    --arg port "$REDIS_PORT" \
+    --arg auth "$REDIS_AUTH" \
+    '{authentication: "access_key", redis_host: $host, redis_port: $port, redis_tls: "true",
+      redis_auth_mode: "access_key", redis_auth: $auth}')
+  np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
+  echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth_mode=access_key redis_auth=****"
+  exit 0
+fi
+
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/identity
+source "$SERVICE_PATH/scripts/lib/identity"
+
+validate_identity_settings
+resolve_link_identity
+echo "Link $LINK_ID: application $LINK_APPLICATION_ID, $IDENTITY_DIMENSION $LINK_ENVIRONMENT, identity $IDENTITY_NAME in $APP_IDENTITY_RESOURCE_GROUP"
+
+rc=0
+lookup_identity || rc=$?
+[ "$rc" -ne 2 ] ||
+  die "managed identity $IDENTITY_NAME does not exist in $APP_IDENTITY_RESOURCE_GROUP: deploy a scope of application $LINK_APPLICATION_ID in $IDENTITY_DIMENSION $LINK_ENVIRONMENT with IAM.MODE azure first, which creates it"
+
+# Another link of the same identity, or this link before a link-update, may have made the
+# assignment: it is imported when the state was lost (a no-op when Azure has none). Its id
+# is the identity's own object id, read from Azure above. A plan that would delete an
+# assignment is refused.
+export TOFU_FORBID_REPLACE=true
+run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" apply "$(access_vars "$OBJECT_ID")" \
+  "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$OBJECT_ID")"
 
 ATTRS=$(jq -n \
   --arg host "$REDIS_HOST" \
   --arg port "$REDIS_PORT" \
-  --arg auth "$REDIS_AUTH" \
-  '{redis_host: $host, redis_port: $port, redis_tls: "true", redis_auth: $auth}')
+  --arg user "$OBJECT_ID" \
+  --arg identity "$IDENTITY_NAME" \
+  '{authentication: "entra_id", redis_host: $host, redis_port: $port, redis_tls: "true",
+    redis_auth_mode: "entra_id", redis_user: $user, redis_identity: $identity}')
 np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
-echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth=****"
+echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth_mode=entra_id redis_user=$OBJECT_ID ($IDENTITY_NAME)"

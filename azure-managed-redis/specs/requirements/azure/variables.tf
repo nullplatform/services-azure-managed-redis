@@ -84,3 +84,14 @@ variable "role_name" {
   type        = string
   default     = null
 }
+
+variable "app_identities_resource_group_id" {
+  description = "Resource id of the resource group of the application managed identities (the scopes' IAM.AZURE.RESOURCE_GROUP, the worker's REDIS_APP_IDENTITY_RESOURCE_GROUP). Set it to offer entra_id links: the worker gets Reader there, to look up the identity a link grants. Null when no link uses entra_id."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.app_identities_resource_group_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[^/]+$", var.app_identities_resource_group_id))
+    error_message = "app_identities_resource_group_id must be null or a resource group id: /subscriptions/<id>/resourceGroups/<name>."
+  }
+}

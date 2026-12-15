@@ -13,3 +13,13 @@ resource_group_name: ""
 # Azure region of the instances, short name (e.g. eastus2). Otherwise from $REDIS_LOCATION,
 # then the resource group's region.
 location: ""
+
+# entra_id links only. Resource group of the application managed identities: the
+# scopes' IAM.AZURE.RESOURCE_GROUP (nullplatform/scopes, IAM.MODE azure). Otherwise from
+# $REDIS_APP_IDENTITY_RESOURCE_GROUP. A link of a service with entra_id fails without it.
+app_identity_resource_group: ""
+
+# entra_id links only. The dimension whose value names the application's identity,
+# np-<application id>-<value>: the scopes' IAM.DIMENSION. Otherwise from
+# $REDIS_IDENTITY_DIMENSION, then "environment".
+identity_dimension: ""
