@@ -14,7 +14,8 @@
 #
 # Azure keys an access policy assignment by the identity's object id, so links of the same
 # application and environment share one: its OpenTofu state is per identity, and an unlink
-# revokes it only when no other active link of the service has that application and environment.
+# revokes it only when no other active entra_id link of the service has that application and
+# environment.
 # shellcheck disable=SC2034  # the variables are read by the scripts that source this file
 
 IDENTITY_NAME_MAX=63
@@ -96,24 +97,45 @@ lookup_identity() {
   [[ "$OBJECT_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "managed identity $IDENTITY_NAME has no principal id"
 }
 
-# The ids of the other active links of the service whose application and environment are
-# the ones of IDENTITY_NAME, from their NRN and dimensions as the API holds them.
+# The environment of <link json> as resolve_link_identity derives it: its dimension, else the
+# dimension of the scope it is linked to. Lowercased; empty when it has none or it is not valid.
+environment_of_link() {
+  local link="$1" raw scope_id
+  raw=$(printf '%s' "$link" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""')
+  scope_id=$(printf '%s' "$link" | jq -r '.scope_id // .scope.id // "" | tostring')
+  if [ -z "$raw" ] && [[ "$scope_id" =~ ^[0-9]+$ ]]; then
+    raw=$(np scope read --id "$scope_id" --format json | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""') ||
+      die "could not read scope $scope_id of a link of service $SERVICE_ID"
+  fi
+  [ -z "$raw" ] || normalize_environment "$raw" || true
+}
+
+# The ids of the other active entra_id links of the service whose application and environment
+# are the ones of IDENTITY_NAME. Application and environment come from each link's NRN and
+# dimensions (or its scope's), the same derivation as the grant. An access_key link does not
+# count: it holds no grant, and its own unlink revokes nothing.
 other_links_of_identity() {
-  local organization_nrn
+  local organization_nrn links link ids=()
   organization_nrn=$(np service read --id "$SERVICE_ID" --format json |
     jq -r '.entity_nrn // "" | capture("(?<org>organization=[0-9]+)").org // ""') ||
     die "could not read service $SERVICE_ID"
   [ -n "$organization_nrn" ] || die "could not resolve the organization of service $SERVICE_ID"
-  np link list --nrn "$organization_nrn" --show-descendants --service-id "$SERVICE_ID" \
+  links=$(np link list --nrn "$organization_nrn" --show-descendants --service-id "$SERVICE_ID" \
     --limit 200 --format json |
-    jq -r --arg self "$LINK_ID" --arg d "$IDENTITY_DIMENSION" \
-      --arg app "$LINK_APPLICATION_ID" --arg env "$LINK_ENVIRONMENT" '[(.results // [])[]
+    jq -c --arg self "$LINK_ID" --arg app "$LINK_APPLICATION_ID" '(.results // [])[]
       | select(.id != $self)
       | select(.status as $s | ["archived", "archiving", "failed", "cancelled"] | index($s) | not)
-      | select(((.entity_nrn // "") | capture("application=(?<id>[0-9]+)").id // "") == $app)
-      | select(((.dimensions // {})[$d] // "" | ascii_downcase) == $env)
-      | .id] | join(", ")' ||
+      | select((.attributes.authentication // .attributes.redis_auth_mode // "") == "entra_id")
+      | select(((.entity_nrn // "") | capture("application=(?<id>[0-9]+)").id // "") == $app)') ||
     die "could not list the links of service $SERVICE_ID"
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    if [ "$(environment_of_link "$link")" = "$LINK_ENVIRONMENT" ]; then
+      ids+=("$(printf '%s' "$link" | jq -r '.id')")
+    fi
+  done <<<"$links"
+  local IFS=','
+  printf '%s' "${ids[*]+"${ids[*]}"}"
 }
 
 # The tofu variables of the access module.
