@@ -23,7 +23,6 @@
           "enum": ["access_key", "entra_id"],
           "default": "access_key",
           "editableOn": ["create"],
-          "visibleOn": ["create", "read"],
           "order": 0
         },
         "redis_host": {
