@@ -1,0 +1,29 @@
+#!/bin/bash
+# Sourced by the scripts that list the links of a service: assert_no_links and lib/identity.
+#
+# Links belong to the linking applications. They are listed from the account of the service,
+# taken from its NRN: the agent's API key is granted on its account, and a list from the
+# organization alone is rejected with 403 for it. Every application the agent serves, and so
+# every link it can have made, is under that account.
+
+# Prints the links of service <service id> as a JSON array. On failure, prints why on stderr
+# and returns 1.
+service_links() {
+  local svc="$1" service nrn links
+  service=$(np service read --id "$svc" --format json 2>&1) || {
+    echo "ERROR: could not read service $svc: $service" >&2
+    return 1
+  }
+  nrn=$(printf '%s' "$service" |
+    jq -r '.entity_nrn // "" | capture("^(?<nrn>organization=[0-9]+:account=[0-9]+)").nrn // ""')
+  if [ -z "$nrn" ]; then
+    echo "ERROR: could not resolve the account of service $svc from its NRN" >&2
+    return 1
+  fi
+  links=$(np link list --nrn "$nrn" --show-descendants --service-id "$svc" \
+    --limit 200 --format json 2>&1) || {
+    echo "ERROR: could not list the links of service $svc under $nrn: $links" >&2
+    return 1
+  }
+  printf '%s' "$links" | jq -c '.results // []'
+}

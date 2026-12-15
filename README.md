@@ -82,7 +82,8 @@ azure-managed-redis/
   entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
   workflows/    one YAML per action: create, update, delete, read, link, link-update, unlink
   scripts/      one script per action; lib/context (configuration, the service's instance), lib/identity
-                (the application identity of an entra_id link) and lib/tofu
+                (the application identity of an entra_id link), lib/links (the service's links, listed
+                from its account) and lib/tofu
   deployment/   OpenTofu: the Azure Managed Redis instance
   identity/     OpenTofu, read only: an application's managed identity, its tags checked (entra_id links)
   access/       OpenTofu: the Entra ID access of an application identity (entra_id links)

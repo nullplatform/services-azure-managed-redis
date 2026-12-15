@@ -18,6 +18,9 @@
 # environment.
 # shellcheck disable=SC2034  # the variables are read by the scripts that source this file
 
+# shellcheck source=lib/links
+source "$SERVICE_PATH/scripts/lib/links"
+
 IDENTITY_NAME_MAX=63
 
 # The ARM id of the assignment of <object id> on the service's instance.
@@ -115,14 +118,10 @@ environment_of_link() {
 # dimensions (or its scope's), the same derivation as the grant. An access_key link does not
 # count: it holds no grant, and its own unlink revokes nothing.
 other_links_of_identity() {
-  local organization_nrn links link ids=()
-  organization_nrn=$(np service read --id "$SERVICE_ID" --format json |
-    jq -r '.entity_nrn // "" | capture("(?<org>organization=[0-9]+)").org // ""') ||
-    die "could not read service $SERVICE_ID"
-  [ -n "$organization_nrn" ] || die "could not resolve the organization of service $SERVICE_ID"
-  links=$(np link list --nrn "$organization_nrn" --show-descendants --service-id "$SERVICE_ID" \
-    --limit 200 --format json |
-    jq -c --arg self "$LINK_ID" --arg app "$LINK_APPLICATION_ID" '(.results // [])[]
+  local all links link ids=()
+  all=$(service_links "$SERVICE_ID") || exit 1
+  links=$(printf '%s' "$all" |
+    jq -c --arg self "$LINK_ID" --arg app "$LINK_APPLICATION_ID" '.[]
       | select(.id != $self)
       | select(.status as $s | ["archived", "archiving", "failed", "cancelled"] | index($s) | not)
       | select((.attributes.authentication // .attributes.redis_auth_mode // "") == "entra_id")
