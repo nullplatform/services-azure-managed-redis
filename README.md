@@ -70,7 +70,10 @@ Entra ID sign-in is always on in Managed Redis; the access keys stay on too, for
 an `entra_id` link does not make the instance keyless: whoever holds the key of an `access_key` link (or
 can read it in Azure) still gets in.
 
-The OpenTofu state of each grant is per identity (key `azure-managed-redis/<service id>/access/<identity>.tfstate`).
+What a link grants or revokes is always derived again: the identity from the link's application (its NRN)
+and dimensions, its object id read from Azure. The attributes stored on a link are not trusted for it. The
+OpenTofu state of each grant is per identity (key `azure-managed-redis/<service id>/access/<identity>.tfstate`),
+and an apply that would delete an assignment is refused.
 
 ## Layout
 
@@ -81,6 +84,7 @@ azure-managed-redis/
   scripts/      one script per action; lib/context (configuration, the service's instance), lib/identity
                 (the application identity of an entra_id link) and lib/tofu
   deployment/   OpenTofu: the Azure Managed Redis instance
+  identity/     OpenTofu, read only: an application's managed identity, its tags checked (entra_id links)
   access/       OpenTofu: the Entra ID access of an application identity (entra_id links)
   specs/        service-spec.json.tpl, links/connect.json.tpl and requirements/azure (the worker's Azure role)
   publish/      publishes the service as the package np-azure-managed-redis (release workflow only)

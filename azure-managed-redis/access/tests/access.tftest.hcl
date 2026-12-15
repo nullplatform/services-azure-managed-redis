@@ -1,59 +1,23 @@
-mock_provider "azurerm" {
-  mock_data "azurerm_user_assigned_identity" {
-    defaults = {
-      principal_id = "22222222-2222-2222-2222-222222222222"
-      tags = {
-        application_id = "123"
-        environment    = "development"
-      }
-    }
-  }
-}
+mock_provider "azurerm" {}
 
 variables {
-  subscription_id              = "00000000-0000-0000-0000-000000000000"
-  managed_redis_id             = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Cache/redisEnterprise/np-cache-0a1b2c3d"
-  identity_name                = "np-123-development"
-  identity_resource_group_name = "rg-app-identities"
-  application_id               = "123"
-  environment                  = "development"
+  subscription_id  = "00000000-0000-0000-0000-000000000000"
+  managed_redis_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Cache/redisEnterprise/np-cache-0a1b2c3d"
+  object_id        = "22222222-2222-2222-2222-222222222222"
 }
 
-run "grants_the_identity_of_the_application" {
+run "grants_the_object_id" {
   command = apply
   assert {
     condition     = azurerm_managed_redis_access_policy_assignment.this.object_id == "22222222-2222-2222-2222-222222222222" && output.object_id == "22222222-2222-2222-2222-222222222222"
     error_message = "object_id: ${azurerm_managed_redis_access_policy_assignment.this.object_id}"
   }
-  assert {
-    condition     = data.azurerm_user_assigned_identity.app[0].name == "np-123-development" && data.azurerm_user_assigned_identity.app[0].resource_group_name == "rg-app-identities"
-    error_message = "looks up the identity by name in the application identities resource group"
-  }
 }
 
-run "refuses_an_identity_of_another_application" {
+run "refuses_a_value_that_is_not_an_object_id" {
   command = plan
   variables {
-    application_id = "456"
+    object_id = "not-an-id"
   }
-  expect_failures = [data.azurerm_user_assigned_identity.app]
-}
-
-run "refuses_an_identity_of_another_environment" {
-  command = plan
-  variables {
-    environment = "production"
-  }
-  expect_failures = [data.azurerm_user_assigned_identity.app]
-}
-
-run "known_object_id_skips_the_lookup" {
-  command = apply
-  variables {
-    object_id = "55555555-5555-5555-5555-555555555555"
-  }
-  assert {
-    condition     = length(data.azurerm_user_assigned_identity.app) == 0 && output.object_id == "55555555-5555-5555-5555-555555555555"
-    error_message = "with object_id set, the identity is not read"
-  }
+  expect_failures = [var.object_id]
 }

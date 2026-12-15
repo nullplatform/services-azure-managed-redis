@@ -45,33 +45,27 @@ if [ "$LINK_AUTHENTICATION" = "access_key" ]; then
   exit 0
 fi
 
-# shellcheck source=lib/identity
-source "$SERVICE_PATH/scripts/lib/identity"
 # shellcheck source=lib/tofu
 source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/identity
+source "$SERVICE_PATH/scripts/lib/identity"
 
 validate_identity_settings
 resolve_link_identity
 echo "Link $LINK_ID: application $LINK_APPLICATION_ID, $IDENTITY_DIMENSION $LINK_ENVIRONMENT, identity $IDENTITY_NAME in $APP_IDENTITY_RESOURCE_GROUP"
 
-# A link-update, or another link of the same identity, already made the assignment: import
-# it when the state was lost, instead of failing on an assignment Azure already has.
-KNOWN_OBJECT_ID=$(echo "$CONTEXT" | jq -r --arg identity "$IDENTITY_NAME" \
-  'if .link.attributes.redis_identity == $identity then .link.attributes.redis_user // "" else "" end')
-if [ -z "$KNOWN_OBJECT_ID" ]; then
-  KNOWN_OBJECT_ID=$(object_id_from_links "$(other_active_links)" "$IDENTITY_NAME")
-fi
-IMPORTS=()
-if [ -n "$KNOWN_OBJECT_ID" ]; then
-  [[ "$KNOWN_OBJECT_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid object id '$KNOWN_OBJECT_ID' stored for $IDENTITY_NAME"
-  IMPORTS+=("azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$KNOWN_OBJECT_ID")")
-fi
+rc=0
+lookup_identity || rc=$?
+[ "$rc" -ne 2 ] ||
+  die "managed identity $IDENTITY_NAME does not exist in $APP_IDENTITY_RESOURCE_GROUP: deploy a scope of application $LINK_APPLICATION_ID in $IDENTITY_DIMENSION $LINK_ENVIRONMENT with IAM.MODE azure first, which creates it"
 
-# The object id is always read from the identity, with its tags checked, not taken from a link.
-run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" apply \
-  "$(access_vars "$IDENTITY_NAME" "$LINK_APPLICATION_ID" "$LINK_ENVIRONMENT" "")" ${IMPORTS[@]+"${IMPORTS[@]}"}
-OBJECT_ID=$(tofu -chdir="$TOFU_WORK_DIR" output -raw object_id)
-[ -n "$OBJECT_ID" ] || die "the access policy assignment of $IDENTITY_NAME has no object id"
+# Another link of the same identity, or this link before a link-update, may have made the
+# assignment: it is imported when the state was lost (a no-op when Azure has none). Its id
+# is the identity's own object id, read from Azure above. A plan that would delete an
+# assignment is refused.
+export TOFU_FORBID_REPLACE=true
+run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" apply "$(access_vars "$OBJECT_ID")" \
+  "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$OBJECT_ID")"
 
 ATTRS=$(jq -n \
   --arg host "$REDIS_HOST" \

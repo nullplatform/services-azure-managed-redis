@@ -14,8 +14,8 @@ source "$SERVICE_PATH/scripts/lib/context"
 
 : "${LINK_ID:?LINK_ID is required}"
 
-# What the link granted, as its link action stored it. The identity may be gone by now
-# (the application deleted), so the revoke needs neither it nor the link's dimensions.
+# Whether the link was an entra_id one. What is revoked is not taken from these attributes:
+# below, the identity comes from the link's application and dimensions, its object id from Azure.
 LINK_ATTRIBUTES=$(echo "$CONTEXT" | jq -c '.link.attributes // {}')
 # The authentication, else what an entra_id grant leaves on the link: when in doubt,
 # revoke rather than leave the identity's access behind.
@@ -34,29 +34,31 @@ if [ "$(link_authentication)" != "entra_id" ]; then
   exit 0
 fi
 
-# shellcheck source=lib/identity
-source "$SERVICE_PATH/scripts/lib/identity"
 # shellcheck source=lib/tofu
 source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/identity
+source "$SERVICE_PATH/scripts/lib/identity"
 
-IDENTITY_NAME=$(echo "$LINK_ATTRIBUTES" | jq -r '.redis_identity // ""')
-OBJECT_ID=$(echo "$LINK_ATTRIBUTES" | jq -r '.redis_user // ""')
-if [ -z "$IDENTITY_NAME" ] || [ -z "$OBJECT_ID" ]; then
-  echo "Link $LINK_ID removed: it granted no identity (its link action did not finish), nothing to revoke"
-  exit 0
-fi
-[[ "$IDENTITY_NAME" =~ ^np-[0-9]+-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "invalid identity '$IDENTITY_NAME' stored on link $LINK_ID"
-[[ "$OBJECT_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid object id '$OBJECT_ID' stored on link $LINK_ID"
 validate_identity_settings
+# The identity is derived again from the link's application (its NRN) and dimensions, and
+# its object id read from Azure: the attributes stored on the link are not used for it.
+resolve_link_identity
 
-SHARING=$(other_active_links | jq -r --arg identity "$IDENTITY_NAME" \
-  '[.[] | select(.attributes.redis_identity == $identity) | .id] | join(", ")')
+SHARING=$(other_links_of_identity)
 if [ -n "$SHARING" ]; then
-  echo "Link $LINK_ID removed: $IDENTITY_NAME keeps its access, still used by link(s) $SHARING"
+  echo "Link $LINK_ID removed: $IDENTITY_NAME keeps its access, application $LINK_APPLICATION_ID is still linked in $IDENTITY_DIMENSION $LINK_ENVIRONMENT by link(s) $SHARING"
   exit 0
 fi
 
-run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" destroy \
-  "$(access_vars "$IDENTITY_NAME" "" "" "$OBJECT_ID")" \
+rc=0
+lookup_identity || rc=$?
+if [ "$rc" -eq 2 ]; then
+  # A deleted identity cannot sign in any more, so an assignment left for it grants nothing;
+  # the instance's delete removes it.
+  echo "Link $LINK_ID removed: managed identity $IDENTITY_NAME no longer exists, nothing to revoke"
+  exit 0
+fi
+
+run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" destroy "$(access_vars "$OBJECT_ID")" \
   "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$OBJECT_ID")"
 echo "Link $LINK_ID removed: access of $IDENTITY_NAME ($OBJECT_ID) to $REDIS_NAME revoked"
