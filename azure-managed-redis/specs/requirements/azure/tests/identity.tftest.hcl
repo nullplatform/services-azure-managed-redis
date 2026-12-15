@@ -89,3 +89,30 @@ run "none_is_rejected" {
   command         = plan
   expect_failures = [terraform_data.identity_choice]
 }
+
+run "app_identities_reader_off_by_default" {
+  command = plan
+  variables {
+    principal_id = "44444444-4444-4444-4444-444444444444"
+  }
+  assert {
+    condition     = length(azurerm_role_assignment.app_identities) == 0
+    error_message = "no role on the application identities without app_identities_resource_group_id"
+  }
+}
+
+run "app_identities_reader" {
+  command = apply
+  variables {
+    principal_id                     = "44444444-4444-4444-4444-444444444444"
+    app_identities_resource_group_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-app-identities"
+  }
+  assert {
+    condition     = azurerm_role_assignment.app_identities[0].role_definition_name == "Reader" && azurerm_role_assignment.app_identities[0].principal_id == "44444444-4444-4444-4444-444444444444"
+    error_message = "the worker reads the application identities with Reader"
+  }
+  assert {
+    condition     = azurerm_role_assignment.app_identities[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-app-identities"
+    error_message = "scope: ${azurerm_role_assignment.app_identities[0].scope}"
+  }
+}

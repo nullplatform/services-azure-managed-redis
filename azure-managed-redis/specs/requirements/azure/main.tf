@@ -6,7 +6,9 @@
 # existing resource group. This module creates a custom role with exactly those
 # rights, scoped to that resource group, and assigns it to the worker's identity
 # there; plus, when the OpenTofu state lives in Azure, Storage Blob Data
-# Contributor on its container. Nothing at subscription level: the service does
+# Contributor on its container, and, for entra_id authentication, Reader on the
+# resource group of the application identities. The custom role already covers
+# the access policy assignments a link makes on the instance's database. Nothing at subscription level: the service does
 # not register resource providers, so Microsoft.Cache must already be registered
 # in the subscription.
 #
@@ -56,6 +58,19 @@ resource "azurerm_role_assignment" "tfstate" {
 
   scope                = var.tfstate_container_id
   role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = local.principal_id
+  principal_type       = var.principal_type
+
+  depends_on = [terraform_data.identity_choice]
+}
+
+# entra_id authentication: a link looks up the application's managed identity
+# (its principal id and its tags) before granting it access to the instance.
+resource "azurerm_role_assignment" "app_identities" {
+  count = var.app_identities_resource_group_id == null ? 0 : 1
+
+  scope                = var.app_identities_resource_group_id
+  role_definition_name = "Reader"
   principal_id         = local.principal_id
   principal_type       = var.principal_type
 

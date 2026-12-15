@@ -32,12 +32,45 @@ delivers `ORDERS_CACHE_REDIS_HOST`:
 | `<SLUG>_REDIS_HOST` | `<name>.<region>.redis.azure.net` |
 | `<SLUG>_REDIS_PORT` | The database port (`10000`) |
 | `<SLUG>_REDIS_TLS` | `true`: connect with TLS (`rediss://`) |
-| `<SLUG>_REDIS_AUTH` | The instance's **primary access key**, as a secret variable |
+| `<SLUG>_REDIS_AUTH_MODE` | `access_key` or `entra_id`, the link's authentication |
+| `<SLUG>_REDIS_AUTH` | `access_key` only: the instance's **primary access key**, as a secret variable |
+| `<SLUG>_REDIS_USER` | `entra_id` only: the object id of the application's managed identity, its Redis user |
+
+Each link chooses how its application signs in, when it is created (**Authentication**; a link-update keeps
+it): `access_key` (the default) hands over the instance's access key, `entra_id` grants the application's
+own managed identity and hands over no secret (see [Entra ID](#entra-id)). Both work on the same instance,
+so links of different applications can use either.
 
 **The access key is shared.** Managed Redis keys belong to the instance, not to a link: every linked
 application gets the same key, and unlinking removes the variables but does not revoke it. To cut an
 application off at once, regenerate the key in Azure and run an update of the service, then a
 link-update of the remaining links, so they get the new key.
+
+### Entra ID
+
+An `entra_id` link grants the linking application's **managed identity** data access to the instance (an
+access policy assignment of the `default` policy on its database). Nothing secret is handed over: the application gets a token for
+`https://redis.azure.com/.default` as its identity and signs in with `AUTH <REDIS_USER> <token>`, renewing
+it before it expires (the Entra ID support of the Redis client libraries does both).
+
+The identity is the one [nullplatform/scopes](https://github.com/nullplatform/scopes) creates for the
+application with `IAM.MODE azure`: `np-<application id>-<environment>`, in the resource group of the
+application identities, whose service account the application's pods run as. So:
+
+- the application's scopes run with `IAM.MODE azure`, and the worker knows that resource group
+  (`REDIS_APP_IDENTITY_RESOURCE_GROUP`, below);
+- the link carries the environment: link the service to a dimension (`environment` by default, the
+  scopes' `IAM.DIMENSION`), or to a scope that has it;
+- the identity exists before the link: a scope of the application in that environment creates it. The
+  link fails otherwise, and also when the identity's `application_id` and `environment` tags are not the
+  link's;
+- unlinking revokes the access, unless another link of the service still uses the same identity.
+
+Entra ID sign-in is always on in Managed Redis; the access keys stay on too, for the `access_key` links. So
+an `entra_id` link does not make the instance keyless: whoever holds the key of an `access_key` link (or
+can read it in Azure) still gets in.
+
+The OpenTofu state of each grant is per identity (key `azure-managed-redis/<service id>/access/<identity>.tfstate`).
 
 ## Layout
 
@@ -45,8 +78,10 @@ link-update of the remaining links, so they get the new key.
 azure-managed-redis/
   entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
   workflows/    one YAML per action: create, update, delete, read, link, link-update, unlink
-  scripts/      one script per action; lib/context (configuration, the service's instance) and lib/tofu
+  scripts/      one script per action; lib/context (configuration, the service's instance), lib/identity
+                (the application identity of an entra_id link) and lib/tofu
   deployment/   OpenTofu: the Azure Managed Redis instance
+  access/       OpenTofu: the Entra ID access of an application identity (entra_id links)
   specs/        service-spec.json.tpl, links/connect.json.tpl and requirements/azure (the worker's Azure role)
   publish/      publishes the service as the package np-azure-managed-redis (release workflow only)
   values.yaml   static configuration, optional
@@ -67,9 +102,11 @@ The worker's environment, set by the organization when installing (see below):
 | `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID` | client secret, instead | A service principal (`AZURE_*` names work too). Used only when there is no federated token |
 | `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER` | no, but set them beyond a trial | Where the OpenTofu state lives. Without them it stays on the worker's disk and is lost with the pod |
 | `AZURE_TFSTATE_RESOURCE_GROUP` | no | Resource group of that storage account; defaults to `REDIS_RESOURCE_GROUP` |
+| `REDIS_APP_IDENTITY_RESOURCE_GROUP` | for `entra_id` links | Resource group of the application managed identities: the scopes' `IAM.AZURE.RESOURCE_GROUP`, in the same subscription |
+| `REDIS_IDENTITY_DIMENSION` | no | The dimension that names the application identity, the scopes' `IAM.DIMENSION`; default `environment` |
 
-[`values.yaml`](./azure-managed-redis/values.yaml) can pin the resource group and the region; a value there
-wins over the environment.
+[`values.yaml`](./azure-managed-redis/values.yaml) can pin the resource group, the region and the two
+`entra_id` link settings; a value there wins over the environment.
 
 ## Install in your organization
 
@@ -107,6 +144,9 @@ module "managed_redis_requirements" {
 
   resource_group_id    = "<the resource group's id>"
   tfstate_container_id = "<the tfstate container's Resource Manager id>" # null without Azure state
+
+  # To offer entra_id links: the resource group of the application identities.
+  app_identities_resource_group_id = "<its id>" # null when no link uses entra_id
 }
 
 # ── agent ────────────────────────────────────────────────────────────
@@ -127,6 +167,8 @@ module "managed_redis_requirements" {
               { name = "REDIS_RESOURCE_GROUP",          value = "<resource group>" },
               { name = "AZURE_TFSTATE_STORAGE_ACCOUNT", value = "<tfstate account>" },
               { name = "AZURE_TFSTATE_CONTAINER",       value = "<tfstate container>" },
+              # entra_id links only:
+              { name = "REDIS_APP_IDENTITY_RESOURCE_GROUP", value = "<resource group of the application identities>" },
             ]
           }]
         }
@@ -187,7 +229,12 @@ the resource group**, a custom role with exactly these (granting **Contributor**
   to read the access key)
 - `Microsoft.Cache/locations/*/read` (status of the long-running operations)
 
-And `Storage Blob Data Contributor` on the tfstate container, when used.
+The custom role also covers the access policy assignments an `entra_id` link makes on the database
+(`Microsoft.Cache/redisEnterprise/databases/accessPolicyAssignments/*`).
+
+And `Storage Blob Data Contributor` on the tfstate container, when used, and `Reader` on the resource group of
+the application identities, with `app_identities_resource_group_id` (an `entra_id` link reads the identity's
+principal id and tags).
 
 ## Local testing
 

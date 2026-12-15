@@ -1,0 +1,95 @@
+#!/bin/bash
+# Sourced by the link scripts of a service with entra_id authentication, after lib/context.
+#
+# The application signs in to Redis as its own managed identity: the one nullplatform/scopes
+# creates with IAM.MODE azure, named after the service account its pods run as,
+# np-<application id>-<environment>, in the resource group of the application identities.
+# Keep the naming in step with the scopes (k8s/utils/resolve_iam_role_name): the environment
+# is the value of the IAM.DIMENSION dimension (identity_dimension here), lowercased; it must
+# then be a DNS-1123 label, and the name at most 63 characters. Nothing is truncated.
+#
+# Azure keys an access policy assignment by the identity's object id, so links of the same
+# application and environment share one: its OpenTofu state is per identity, and an unlink
+# revokes it only when no other link of the service still uses that identity.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+IDENTITY_NAME_MAX=63
+
+# The ARM id of the assignment of <object id> on the service's instance.
+assignment_id() {
+  printf '%s/databases/default/accessPolicyAssignments/%s' "$REDIS_ID" "$1"
+}
+
+# Sets LINK_APPLICATION_ID, LINK_ENVIRONMENT and IDENTITY_NAME for the link of this action.
+resolve_link_identity() {
+  local dimensions link_nrn scope_id scope_out
+
+  LINK_APPLICATION_ID=$(echo "$CONTEXT" | jq -r '
+    ((.link.entity_nrn // .link.entity.nrn // "") | capture("application=(?<id>[0-9]+)").id) // ""')
+  if [ -z "$LINK_APPLICATION_ID" ]; then
+    # The notification may carry only the link's own fields: its application is in its NRN.
+    link_nrn=$(np link read --id "$LINK_ID" --format json | jq -r '.entity_nrn // ""') ||
+      die "could not read link $LINK_ID"
+    LINK_APPLICATION_ID=$(printf '%s' "$link_nrn" | jq -Rr 'capture("application=(?<id>[0-9]+)").id // ""')
+  fi
+  [[ "$LINK_APPLICATION_ID" =~ ^[0-9]+$ ]] || die "could not resolve the application of link $LINK_ID"
+
+  # The link's dimensions, else those of the scope it is linked to.
+  LINK_ENVIRONMENT=$(echo "$CONTEXT" | jq -r --arg d "$IDENTITY_DIMENSION" \
+    '.link.dimensions[$d] // .link.scope.dimensions[$d] // ""')
+  scope_id=$(echo "$CONTEXT" | jq -r '.link.scope.id // .link.scope_id // "" | tostring')
+  if [ -z "$LINK_ENVIRONMENT" ] && [ -n "$scope_id" ]; then
+    [[ "$scope_id" =~ ^[0-9]+$ ]] || die "invalid scope id '$scope_id' on link $LINK_ID"
+    scope_out=$(np scope read --id "$scope_id" --format json) || die "could not read scope $scope_id of link $LINK_ID"
+    LINK_ENVIRONMENT=$(printf '%s' "$scope_out" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""')
+  fi
+  if [ -z "$LINK_ENVIRONMENT" ]; then
+    dimensions=$(echo "$CONTEXT" | jq -c '.link.dimensions // {}')
+    die "link $LINK_ID has no '$IDENTITY_DIMENSION' dimension (it has $dimensions): with entra_id authentication the application signs in as its identity per '$IDENTITY_DIMENSION', so link the service to that dimension, or to a scope that has it"
+  fi
+
+  LINK_ENVIRONMENT=$(printf '%s' "$LINK_ENVIRONMENT" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  [[ "$LINK_ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] ||
+    die "'$IDENTITY_DIMENSION' value '$LINK_ENVIRONMENT' of link $LINK_ID is not a valid Kubernetes name once lowercased, so no scope names an identity after it"
+  IDENTITY_NAME="np-$LINK_APPLICATION_ID-$LINK_ENVIRONMENT"
+  [ "${#IDENTITY_NAME}" -le "$IDENTITY_NAME_MAX" ] ||
+    die "identity name '$IDENTITY_NAME' of link $LINK_ID has more than $IDENTITY_NAME_MAX characters"
+}
+
+# The active links of the service other than this action's, with their attributes, as a JSON array.
+other_active_links() {
+  local organization_nrn
+  organization_nrn=$(np service read --id "$SERVICE_ID" --format json |
+    jq -r '.entity_nrn // "" | capture("(?<org>organization=[0-9]+)").org // ""') ||
+    die "could not read service $SERVICE_ID"
+  [ -n "$organization_nrn" ] || die "could not resolve the organization of service $SERVICE_ID"
+  np link list --nrn "$organization_nrn" --show-descendants --service-id "$SERVICE_ID" \
+    --limit 200 --format json |
+    jq -c --arg self "$LINK_ID" '[(.results // [])[]
+      | select(.id != $self)
+      | select(.status as $s | ["archived", "archiving", "failed", "cancelled"] | index($s) | not)]' ||
+    die "could not list the links of service $SERVICE_ID"
+}
+
+# The object id another active link already granted to <identity name>, if any.
+object_id_from_links() {
+  printf '%s' "$1" | jq -r --arg identity "$2" \
+    '[.[] | select(.attributes.redis_identity == $identity) | .attributes.redis_user // empty][0] // ""'
+}
+
+# The tofu variables of the access module.
+access_vars() {
+  local identity="$1" application_id="$2" environment="$3" object_id="$4"
+  jq -n \
+    --arg subscription_id "$SUBSCRIPTION_ID" \
+    --arg managed_redis_id "$REDIS_ID" \
+    --arg identity_name "$identity" \
+    --arg identity_resource_group_name "$APP_IDENTITY_RESOURCE_GROUP" \
+    --arg application_id "$application_id" \
+    --arg environment "$environment" \
+    --arg object_id "$object_id" \
+    '{subscription_id: $subscription_id, managed_redis_id: $managed_redis_id,
+      identity_name: $identity_name, identity_resource_group_name: $identity_resource_group_name,
+      application_id: $application_id, environment: $environment,
+      object_id: (if $object_id == "" then null else $object_id end)}'
+}
