@@ -273,7 +273,7 @@ grant_identity() {
 # "fail" the action fails (a link-update, which can run again), with "keep" it goes on
 # with a warning (an unlink, which must not be blocked by another link).
 revoke_unless_covered() {
-  local candidates="$1" on_unknown="${2:-fail}" kept identity principal resource name rc
+  local candidates="$1" on_unknown="${2:-fail}" kept identity principal name
   [ "$(printf '%s' "$candidates" | jq 'length')" -gt 0 ] || return 0
   if ! kept=$(principals_of_other_links); then
     if [ "$on_unknown" = "keep" ]; then
@@ -285,21 +285,13 @@ revoke_unless_covered() {
   while IFS= read -r identity; do
     [ -n "$identity" ] || continue
     principal=$(printf '%s' "$identity" | jq -r '.principal_id')
-    resource=$(printf '%s' "$identity" | jq -r '.resource_id')
     name=$(printf '%s' "$identity" | jq -r '.name // "" | if . == "" then "identity" else . end')
     if grep -qxF "$principal" <<<"$kept"; then
       echo "Link $LINK_ID: $name ($principal) keeps its access, another link of the service still holds or covers it"
       continue
     fi
-    # Links made before redis_identities stored no resource id: revoke by object id alone.
-    if [ -n "$resource" ]; then
-      rc=0
-      lookup_identity "$resource" "$principal" || rc=$?
-      if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
-        echo "Link $LINK_ID: $name ($principal) no longer exists in Azure, nothing to revoke"
-        continue
-      fi
-    fi
+    # Revoked by object id, whatever the identity's resource looks like now: the assignment
+    # is keyed by the principal, and destroying one whose identity is gone is harmless.
     run_tofu access "$(access_state_key "$principal")" destroy "$(access_vars "$principal")" \
       "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$principal")"
     echo "Link $LINK_ID: access of $name ($principal) to $REDIS_NAME revoked"

@@ -191,13 +191,12 @@ setup() {
   [ -z "$(revoked)" ]
 }
 
-@test "unlink: an identity that no longer exists in Azure is not revoked" {
+@test "unlink: an identity that no longer exists in Azure is still revoked by its principal" {
   touch "$FIXTURES/missing-np-scope-103"
-  link_fixture '{"environment":"production"}' "" '{"authentication":"entra_id"}'
+  link_fixture '{"environment":"production"}' "" '{"authentication":"entra_id","redis_identities":[{"name":"np-scope-103","principal_id":"'"$P3"'","resource_id":""}]}'
   run_action delete link_delete
   [ "$status" -eq 0 ]
-  [ -z "$(revoked)" ]
-  [[ "$output" == *"no longer exists in Azure"* ]]
+  [[ "$(revoked)" == *"$P3"* ]]
 }
 
 @test "unlink: when other links cannot be resolved, nothing is revoked and the unlink goes on" {
