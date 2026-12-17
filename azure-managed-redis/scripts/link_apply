@@ -100,5 +100,5 @@ ATTRS=$(jq -n \
   --argjson identities "$GRANTED" \
   '{authentication: "entra_id", redis_host: $host, redis_port: $port, redis_tls: "true",
     redis_auth_mode: "entra_id", redis_identities: $identities}')
-np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
+store_link_attributes "$ATTRS"
 echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth_mode=entra_id, $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies) granted"

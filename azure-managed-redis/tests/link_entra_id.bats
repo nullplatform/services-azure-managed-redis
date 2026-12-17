@@ -276,3 +276,13 @@ setup() {
   [ "$status" -eq 0 ]
   [ "$(revoked)" = "$P3" ]
 }
+
+@test "link: the attributes are also the action's results, so the action's parameters do not replace them" {
+  link_fixture '{"environment":"development"}'
+  run_action create link_apply
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FIXTURES/action-id")" = "action-1" ]
+  [ "$(action_results '.redis_identities | map(.principal_id) | join(",")')" = "$P1" ]
+  [ "$(action_results '.redis_host')" = "np-cache.example.redis.azure.net" ]
+  [ "$(action_results 'has("redis_user")')" = "false" ]
+}

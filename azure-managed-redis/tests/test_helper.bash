@@ -14,11 +14,13 @@ helper_setup() {
 
   cat >"$BATS_TEST_TMPDIR/bin/np" <<'STUB'
 #!/bin/bash
-args="$*" id="" body=""
+args="$*" id="" body="" results="" link_action=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --id) id="$2"; shift ;;
     --body) body="$2"; shift ;;
+    --results) results="$2"; shift ;;
+    --link-action-id) link_action="$2"; shift ;;
   esac
   shift
 done
@@ -27,6 +29,9 @@ case "$args" in
   "link read"*) answer link.json ;;
   "link list"*) answer links.json ;;
   "link patch"*) printf '%s' "$body" >"$FIXTURES/patch.json" ;;
+  "link action update"*)
+    printf '%s' "$link_action" >"$FIXTURES/action-id"
+    printf '%s' "$results" >"$FIXTURES/results.json" ;;
   "scope read"*) answer "scope-$id.json" ;;
   "scope list"*) answer scopes.json ;;
   "service read"*) if [ "$id" = "svc-1" ]; then answer service-redis.json; else answer "service-$id.json"; fi ;;
@@ -127,4 +132,8 @@ revoked() { grep '^destroy ' "$FIXTURES/tofu.log" 2>/dev/null | cut -d' ' -f2 | 
 
 patched() { # <jq expression on the patched attributes>
   jq -r ".attributes | $1" "$FIXTURES/patch.json"
+}
+
+action_results() { # <jq expression on the results written to the link action>
+  jq -r "$1" "$FIXTURES/results.json"
 }

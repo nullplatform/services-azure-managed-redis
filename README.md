@@ -92,7 +92,9 @@ an `entra_id` link does not make the instance keyless: whoever holds the key of 
 can read it in Azure) still gets in.
 
 What a link grants is always derived again from the scopes it covers and checked in Azure. The link stores,
-without exporting it, the identities it granted (`redis_identities`), only to know what to revoke later. The
+without exporting it, the identities it granted (`redis_identities`), only to know what to revoke later. It also
+writes them as the results of its action, since nullplatform writes an action's results over the link's attributes
+when the action ends. The
 OpenTofu state of each grant is per identity (key `azure-managed-redis/<service id>/access/<principal id>.tfstate`;
 an assignment Azure already has is imported, not created again), and an apply that would delete an
 assignment is refused.
