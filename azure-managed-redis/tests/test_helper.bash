@@ -1,7 +1,8 @@
 # Shared by the bats tests: a copy of the service under BATS_TEST_TMPDIR, with np and tofu
 # stubbed. np answers from JSON files in $FIXTURES; tofu records the grants (apply) and
 # revokes (destroy) of the access module in $FIXTURES/tofu.log, and fails the identity
-# lookup of <name> when $FIXTURES/missing-<name> or $FIXTURES/mismatch-<name> exists.
+# lookup of <name> when $FIXTURES/missing-<name>, $FIXTURES/mismatch-<name> (another principal)
+# or $FIXTURES/foreign-<name> (tags of another application or scope) exists.
 
 helper_setup() {
   export SERVICE_PATH="$BATS_TEST_TMPDIR/service"
@@ -46,6 +47,7 @@ case "${2:-}" in
       name=$(jq -r .identity_name "$vars")
       if [ -f "$FIXTURES/missing-$name" ]; then echo "Error: identity was not found" >&2; exit 1; fi
       if [ -f "$FIXTURES/mismatch-$name" ]; then echo "Error: Resource postcondition failed" >&2; exit 1; fi
+      if [ -f "$FIXTURES/foreign-$name" ]; then echo "Error: Resource postcondition failed: Managed identity $name does not carry the tags" >&2; exit 1; fi
     fi ;;
   show) echo '{}' ;;
   apply) echo "apply $(jq -r .object_id "$vars")" >>"$FIXTURES/tofu.log" ;;
@@ -61,6 +63,7 @@ STUB
   export ARM_TENANT_ID="00000000-0000-0000-0000-000000000002"
   export ARM_SUBSCRIPTION_ID="00000000-0000-0000-0000-000000000000"
   export REDIS_RESOURCE_GROUP="rg-example"
+  export REDIS_APP_IDENTITY_RESOURCE_GROUP="rg-identities"
   unset AZURE_FEDERATED_TOKEN_FILE AZURE_TFSTATE_STORAGE_ACCOUNT AZURE_TFSTATE_CONTAINER
 }
 
@@ -79,9 +82,10 @@ scope() { # <id> <environment> <instance id> [status] [application id]
       dimensions: {environment: $env}}'
 }
 
-scope_service() { # <identity name> <principal id>
-  jq -nc --arg name "$1" --arg p "$2" --arg r "$(resource_id "$1")" \
-    '{attributes: {scope_identity: {namespace: "example", name: $name, principal_id: $p,
+scope_service() { # <identity name> <principal id> <scope id> [application id]
+  jq -nc --arg name "$1" --arg p "$2" --arg r "$(resource_id "$1")" --arg sid "$3" --arg app "${4:-10}" \
+    '{type: "scope", entity_nrn: "organization=1:account=2:namespace=3:application=\($app):scope=\($sid)",
+      attributes: {scope_identity: {namespace: "example", name: $name, principal_id: $p,
       client_id: "00000000-0000-0000-0000-00000000000c", resource_id: $r}}}'
 }
 

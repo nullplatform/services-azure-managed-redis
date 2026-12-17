@@ -21,10 +21,10 @@ setup() {
     $(scope 103 production inst-103),
     $(scope 104 development inst-104 deleted),
     $(scope 105 development inst-105)]}"
-  fixture service-inst-101.json "$(scope_service np-10-development "$P1")"
-  fixture service-inst-102.json "$(scope_service np-10-development "$P1")"
-  fixture service-inst-103.json "$(scope_service np-scope-103 "$P3")"
-  fixture service-inst-104.json "$(scope_service np-scope-104 "$P2")"
+  fixture service-inst-101.json "$(scope_service np-10-development "$P1" 101)"
+  fixture service-inst-102.json "$(scope_service np-10-development "$P1" 102)"
+  fixture service-inst-103.json "$(scope_service np-scope-103 "$P3" 103)"
+  fixture service-inst-104.json "$(scope_service np-scope-104 "$P2" 104)"
   fixture service-inst-105.json '{"attributes":{}}'
   for id in 101 102 103 104 105; do
     fixture "scope-$id.json" "$(jq -c --arg id "$id" '.results[] | select((.id | tostring) == $id)' "$FIXTURES/scopes.json")"
@@ -118,7 +118,7 @@ setup() {
 }
 
 @test "a malformed published resource id fails the link" {
-  fixture service-inst-103.json "{\"attributes\":{\"scope_identity\":{\"name\":\"x\",\"principal_id\":\"$P3\",\"resource_id\":\"/subscriptions/x\"}}}"
+  fixture service-inst-103.json "$(scope_service x "$P3" 103 | jq -c '.attributes.scope_identity.resource_id = "/subscriptions/x"')"
   link_fixture '{"environment":"production"}'
   run_action create link_apply
   [ "$status" -ne 0 ]
@@ -183,7 +183,7 @@ setup() {
 
 @test "unlink keeps an identity another link of another application covers" {
   fixture scope-201.json "$(scope 201 production inst-201 active 11)"
-  fixture service-inst-201.json "$(scope_service np-scope-103 "$P3")"
+  fixture service-inst-201.json "$(scope_service np-scope-103 "$P3" 201 11)"
   link_fixture '{"environment":"production"}' "" '{"authentication":"entra_id"}'
   fixture links.json "{\"results\":[$(other_link link-2 active entra_id '{}' '{}' 201 11)]}"
   run_action delete link_delete
@@ -224,4 +224,55 @@ setup() {
   [ "$status" -eq 0 ]
   [ "$(patched '.redis_auth')" = "REDACTED" ]
   [ -z "$(granted)" ]
+}
+
+@test "link: a scope_identity read from a service that is not the scope's own is refused" {
+  fixture service-inst-103.json "$(scope_service np-scope-103 "$P3" 999)"
+  link_fixture '{"environment":"production"}'
+  run_action create link_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not to the scope"* ]]
+  [ -z "$(granted)" ]
+}
+
+@test "link: an identity outside the resource group of the scopes' identities is refused" {
+  fixture service-inst-103.json "$(scope_service np-scope-103 "$P3" 103 | jq -c '.attributes.scope_identity.resource_id |= sub("rg-identities"; "rg-other")')"
+  link_fixture '{"environment":"production"}'
+  run_action create link_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not in the resource group of the scopes' identities"* ]]
+  [ -z "$(granted)" ]
+}
+
+@test "link: the resource group is compared case-insensitively" {
+  fixture service-inst-103.json "$(scope_service np-scope-103 "$P3" 103 | jq -c '.attributes.scope_identity.resource_id |= sub("rg-identities"; "RG-Identities")')"
+  link_fixture '{"environment":"production"}'
+  run_action create link_apply
+  [ "$status" -eq 0 ]
+  [ "$(granted)" = "$P3" ]
+}
+
+@test "link: an identity not tagged for the application and its scopes is refused" {
+  touch "$FIXTURES/foreign-np-scope-103"
+  link_fixture '{"environment":"production"}'
+  run_action create link_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"is not tagged as an identity of application 10"* ]]
+  [ -z "$(granted)" ]
+}
+
+@test "link: entra_id needs the resource group of the scopes' identities" {
+  unset REDIS_APP_IDENTITY_RESOURCE_GROUP
+  link_fixture '{"environment":"production"}'
+  run_action create link_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"REDIS_APP_IDENTITY_RESOURCE_GROUP"* ]]
+}
+
+@test "unlink: works without the resource group setting, revoking what the link stored" {
+  unset REDIS_APP_IDENTITY_RESOURCE_GROUP
+  link_fixture '{"environment":"production"}' "" '{"authentication":"entra_id","redis_identities":['"$(stored np-scope-103 "$P3")"']}'
+  run_action delete link_delete
+  [ "$status" -eq 0 ]
+  [ "$(revoked)" = "$P3" ]
 }

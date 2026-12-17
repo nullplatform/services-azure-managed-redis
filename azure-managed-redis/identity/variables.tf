@@ -22,3 +22,23 @@ variable "principal_id" {
     error_message = "principal_id must be an object id (a UUID)."
   }
 }
+
+variable "application_id" {
+  description = "Application of the link: the identity must carry it in its application_id tag"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.application_id))
+    error_message = "application_id must be a numeric application id."
+  }
+}
+
+variable "scope_ids" {
+  description = "Scopes that published the identity: a scope_id tag on it, if any, must be one of them"
+  type        = list(string)
+
+  validation {
+    condition     = length(var.scope_ids) > 0 && alltrue([for s in var.scope_ids : can(regex("^[0-9]+$", s))])
+    error_message = "scope_ids must list at least one numeric scope id."
+  }
+}

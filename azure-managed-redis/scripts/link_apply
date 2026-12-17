@@ -52,7 +52,9 @@ source "$SERVICE_PATH/scripts/lib/tofu"
 # shellcheck source=lib/identity
 source "$SERVICE_PATH/scripts/lib/identity"
 
+validate_identity_settings
 LINK_JSON=$(current_link)
+LINK_APPLICATION_ID=$(application_of "$(echo "$LINK_JSON" | jq -r '.entity_nrn // ""')")
 IDENTITIES=$(link_identities "$LINK_JSON") || die "could not resolve the identities link $LINK_ID grants"
 COUNT=$(echo "$IDENTITIES" | jq 'length')
 echo "Link $LINK_ID: covers $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies)$(echo "$IDENTITIES" |
@@ -62,18 +64,21 @@ if [ "$COUNT" -eq 0 ]; then
 fi
 
 # Each identity must exist in Azure at the published resource id, with the published
-# principal id, before anything is granted.
+# principal id and the tags of the link's application (and of a scope that published it, if
+# it is a scope's own), before anything is granted.
 while IFS= read -r identity; do
   [ -n "$identity" ] || continue
   resource=$(echo "$identity" | jq -r '.resource_id')
   principal=$(echo "$identity" | jq -r '.principal_id')
   scopes=$(echo "$identity" | jq -r '.scopes | join(", ")')
   rc=0
-  lookup_identity "$resource" "$principal" || rc=$?
+  lookup_identity "$resource" "$principal" "$LINK_APPLICATION_ID" "$(echo "$identity" | jq -c '.scopes')" || rc=$?
   [ "$rc" -ne 2 ] ||
     die "managed identity $resource, published by scope(s) $scopes, does not exist in Azure: update the scope(s) so they publish their current identity, then this link"
   [ "$rc" -ne 3 ] ||
     die "managed identity $resource, published by scope(s) $scopes, does not have the published principal id $principal: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 4 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, is not tagged as an identity of application $LINK_APPLICATION_ID (application_id) and of those scopes (scope_id): it is not granted"
 done < <(echo "$IDENTITIES" | jq -c '.[]')
 
 while IFS= read -r principal; do

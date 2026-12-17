@@ -14,8 +14,13 @@
 #   dimensions covers all of them.
 #
 # What is granted is always derived again from the platform (the scopes and what they
-# publish) and checked against Azure (the identity at the published resource id must exist
-# and have the published principal id). The identities stored on a link (redis_identities)
+# publish) and checked before anything is granted:
+# - the service the value is read from is the scope's own (its entity is the scope);
+# - the identity is in the configured resource group of the scopes' identities, in the
+#   worker's subscription (app_identity_resource_group);
+# - in Azure, the identity exists, has the published principal id and carries the tags the
+#   scopes put on the identities they create: application_id of the link's application and,
+#   when it has one, scope_id of a scope that published it. The identities stored on a link (redis_identities)
 # only say what it granted, so that a link-update or an unlink knows what to revoke.
 #
 # Azure keys an access policy assignment by the identity's object id, so links that cover
@@ -32,6 +37,24 @@ IDENTITY_ID_RE='^/subscriptions/([0-9a-fA-F-]{36})/resource[Gg]roups/([-A-Za-z0-
 
 warn() {
   echo "WARNING: $*" >&2
+}
+
+# entra_id links: the resource group of the scopes' identities, checked before anything
+# reaches Azure.
+validate_identity_settings() {
+  [ -n "$APP_IDENTITY_RESOURCE_GROUP" ] ||
+    die "entra_id authentication needs the resource group of the scopes' managed identities: set REDIS_APP_IDENTITY_RESOURCE_GROUP on the worker (the scopes' IAM.AZURE.RESOURCE_GROUP; README, Entra ID)"
+  [[ "$APP_IDENTITY_RESOURCE_GROUP" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] ||
+    die "invalid resource group of the scopes' identities '$APP_IDENTITY_RESOURCE_GROUP'"
+}
+
+# Whether <resource id> is a managed identity in the worker's subscription and the
+# configured resource group of the scopes' identities (both compared case-insensitively,
+# as Azure does).
+in_identity_resource_group() {
+  [[ "$1" =~ $IDENTITY_ID_RE ]] || return 1
+  [ "$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$SUBSCRIPTION_ID" | tr '[:upper:]' '[:lower:]')" ] &&
+    [ "$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$APP_IDENTITY_RESOURCE_GROUP" | tr '[:upper:]' '[:lower:]')" ]
 }
 
 # The ARM id of the assignment of <object id> on the service's instance.
@@ -116,9 +139,11 @@ covered_scopes() {
 }
 
 # Prints the scope_identity <scope json> publishes in the attributes of its service, or
-# nothing when it publishes none. On failure to read the service, returns 1.
+# nothing when it publishes none. A published identity is taken only from the scope's own
+# service: its entity is the scope (its entity_nrn is the scope's NRN), else returns 4. On failure to read the service,
+# returns 1.
 published_identity() {
-  local scope="$1" scope_id instance_id svc
+  local scope="$1" scope_id instance_id svc ident scope_nrn svc_nrn
   scope_id=$(printf '%s' "$scope" | jq -r '.id // "" | tostring')
   instance_id=$(printf '%s' "$scope" | jq -r '.instance_id // ""')
   [ -n "$instance_id" ] || return 0
@@ -126,7 +151,15 @@ published_identity() {
     echo "ERROR: could not read the service of scope $scope_id: $svc" >&2
     return 1
   }
-  printf '%s' "$svc" | jq -c '.attributes.scope_identity // empty | select(type == "object")' 2>/dev/null || true
+  ident=$(printf '%s' "$svc" | jq -c '.attributes.scope_identity // empty | select(type == "object")' 2>/dev/null) || ident=""
+  [ -n "$ident" ] || return 0
+  scope_nrn=$(printf '%s' "$scope" | jq -r '.nrn // ""')
+  svc_nrn=$(printf '%s' "$svc" | jq -r '.entity_nrn // ""' 2>/dev/null) || svc_nrn=""
+  if [ -z "$scope_nrn" ] || [ "$svc_nrn" != "$scope_nrn" ]; then
+    echo "ERROR: service $instance_id of scope $scope_id belongs to '$svc_nrn', not to the scope ('$scope_nrn')" >&2
+    return 4
+  fi
+  printf '%s' "$ident"
 }
 
 # Prints the distinct identities the scopes covered by <link json> publish, as a JSON array
@@ -136,12 +169,17 @@ published_identity() {
 # malformed value is left out instead: used to know what other links cover, never to grant.
 # On failure, prints why on stderr and returns 1.
 link_identities() {
-  local link="$1" quiet="${2:-}" scopes scope sid ident principal resource name found=()
+  local link="$1" quiet="${2:-}" scopes scope sid ident principal resource name rc found=()
   scopes=$(covered_scopes "$link") || return 1
   while IFS= read -r scope; do
     [ -n "$scope" ] || continue
     sid=$(printf '%s' "$scope" | jq -r '.id // "" | tostring')
-    ident=$(published_identity "$scope") || return 1
+    rc=0
+    ident=$(published_identity "$scope") || rc=$?
+    if [ "$rc" -eq 4 ] && [ -n "$quiet" ]; then
+      continue
+    fi
+    [ "$rc" -eq 0 ] || return 1
     [ -n "$ident" ] || ident='{}'
     principal=$(printf '%s' "$ident" | jq -r '.principal_id // "" | tostring')
     resource=$(printf '%s' "$ident" | jq -r '.resource_id // "" | tostring')
@@ -155,6 +193,13 @@ link_identities() {
         continue
       fi
       echo "ERROR: scope $sid publishes a scope_identity whose principal_id is not an object id or whose resource_id is not a user-assigned managed identity: '$principal', '$resource'" >&2
+      return 1
+    fi
+    if ! in_identity_resource_group "$resource"; then
+      if [ -n "$quiet" ]; then
+        continue
+      fi
+      echo "ERROR: scope $sid publishes managed identity '$resource', which is not in the resource group of the scopes' identities ($APP_IDENTITY_RESOURCE_GROUP, subscription $SUBSCRIPTION_ID)" >&2
       return 1
     fi
     # The published name, else the one in the resource id: only for messages.
@@ -208,11 +253,13 @@ principals_of_other_links() {
   printf '%s\n' "${ids[@]+"${ids[@]}"}" | sed '/^$/d' | sort -u
 }
 
-# Checks in Azure that the identity at <resource id> exists and has <principal id>.
-# Returns 2 when it does not exist, 3 when its principal id is another one.
+# Checks in Azure that the identity at <resource id> exists, has <principal id>, and carries
+# the tag application_id=<application id> and, if it has a scope_id tag, one of <scope ids>
+# (a JSON array). Returns 2 when it does not exist, 3 when its principal id is another
+# one, 4 when its tags do not say it belongs to the application and those scopes.
 LOOKUP_INITIALIZED=""
 lookup_identity() {
-  local resource="$1" principal="$2" work out
+  local resource="$1" principal="$2" application="$3" scope_ids="$4" work out
   [[ "$resource" =~ $IDENTITY_ID_RE ]] || die "invalid managed identity resource id '$resource'"
   work="$SERVICE_PATH/output/work/${SERVICE_ID}/${ACTION_ID:-local}/identity"
   if [ -z "$LOOKUP_INITIALIZED" ]; then
@@ -225,8 +272,11 @@ lookup_identity() {
     --arg identity_resource_group_name "${BASH_REMATCH[2]}" \
     --arg identity_name "${BASH_REMATCH[3]}" \
     --arg principal_id "$principal" \
+    --arg application_id "$application" \
+    --argjson scope_ids "$scope_ids" \
     '{subscription_id: $subscription_id, identity_name: $identity_name,
-      identity_resource_group_name: $identity_resource_group_name, principal_id: $principal_id}' >"$work/terraform.tfvars.json"
+      identity_resource_group_name: $identity_resource_group_name, principal_id: $principal_id,
+      application_id: $application_id, scope_ids: $scope_ids}' >"$work/terraform.tfvars.json"
 
   ensure_tofu
   # One init per action: the identities differ only in their variables.
@@ -237,6 +287,9 @@ lookup_identity() {
   if ! out=$(tofu -chdir="$work" plan -input=false -no-color 2>&1); then
     if grep -qiE 'was not found|ResourceNotFound|StatusCode=404' <<<"$out"; then
       return 2
+    fi
+    if grep -qF 'does not carry the tags' <<<"$out"; then
+      return 4
     fi
     if grep -qF 'Resource postcondition failed' <<<"$out"; then
       return 3

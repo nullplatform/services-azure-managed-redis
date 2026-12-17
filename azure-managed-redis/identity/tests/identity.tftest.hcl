@@ -2,6 +2,7 @@ mock_provider "azurerm" {
   mock_data "azurerm_user_assigned_identity" {
     defaults = {
       principal_id = "aaaaaaaa-2222-2222-2222-222222222222"
+      tags         = { application_id = "10", scope_id = "101" }
     }
   }
 }
@@ -11,6 +12,8 @@ variables {
   identity_name                = "example-identity"
   identity_resource_group_name = "rg-example"
   principal_id                 = "aaaaaaaa-2222-2222-2222-222222222222"
+  application_id               = "10"
+  scope_ids                    = ["101"]
 }
 
 run "reads_the_published_identity" {
@@ -50,4 +53,50 @@ run "refuses_a_value_that_is_not_an_object_id" {
     principal_id = "not-an-id"
   }
   expect_failures = [var.principal_id]
+}
+
+run "accepts_an_identity_shared_by_the_application_without_scope_id" {
+  command = plan
+  override_data {
+    target = data.azurerm_user_assigned_identity.this
+    values = {
+      principal_id = "aaaaaaaa-2222-2222-2222-222222222222"
+      tags         = { application_id = "10", environment = "development" }
+    }
+  }
+  variables {
+    scope_ids = ["101", "102"]
+  }
+  assert {
+    condition     = output.principal_id == "aaaaaaaa-2222-2222-2222-222222222222"
+    error_message = "a shared identity of the application is accepted"
+  }
+}
+
+run "refuses_an_identity_of_another_application" {
+  command = plan
+  variables {
+    application_id = "11"
+  }
+  expect_failures = [data.azurerm_user_assigned_identity.this]
+}
+
+run "refuses_an_identity_of_another_scope" {
+  command = plan
+  variables {
+    scope_ids = ["102"]
+  }
+  expect_failures = [data.azurerm_user_assigned_identity.this]
+}
+
+run "refuses_an_identity_without_tags" {
+  command = plan
+  override_data {
+    target = data.azurerm_user_assigned_identity.this
+    values = {
+      principal_id = "aaaaaaaa-2222-2222-2222-222222222222"
+      tags         = {}
+    }
+  }
+  expect_failures = [data.azurerm_user_assigned_identity.this]
 }

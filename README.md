@@ -64,13 +64,22 @@ The scopes a link covers:
 Each scope run by [nullplatform/scopes](https://github.com/nullplatform/scopes) with `IAM.MODE azure`
 publishes its managed identity in the `scope_identity` attribute of its service (`principal_id`,
 `resource_id`, ...). Whether it is the scope's own identity or one shared by several scopes is up to the
-scope: the link takes what is published, checks that the identity exists in Azure at that `resource_id` with
-that `principal_id`, and grants it. So:
+scope, and so is its name: the link never builds or checks identity names. It takes what is published and,
+before granting it, checks that:
+
+- the value comes from the scope's own service (the service's entity is that scope);
+- the identity is in the resource group of the scopes' identities (`REDIS_APP_IDENTITY_RESOURCE_GROUP`, the
+  scopes' `IAM.AZURE.RESOURCE_GROUP`) in the worker's subscription;
+- in Azure, the identity exists at that `resource_id` with that `principal_id`, and carries the tags the scopes
+  put on their identities: `application_id` of the link's application and, on a scope's own identity,
+  `scope_id` of a scope that published it.
+
+So:
 
 - the application's scopes run with `IAM.MODE azure`; a scope that publishes no identity (another IAM mode,
   or a scope created before it published one, until its next update) is left out with a warning;
-- the link fails when a published identity does not exist in Azure or has another principal id; update the
-  scope so it publishes its current identity, then the link;
+- the link fails when a published identity fails any of those checks (for one that was recreated, update
+  the scope so it publishes its current identity, then the link);
 - a link that covers no scope with an identity grants nothing and does not fail. A **scope created after the
   link** gets access on the **next update of the link**;
 - the worker reads the identities: it needs `Reader` where the scopes create them (below);
@@ -121,9 +130,10 @@ The worker's environment, set by the organization when installing (see below):
 | `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID` | client secret, instead | A service principal (`AZURE_*` names work too). Used only when there is no federated token |
 | `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER` | no, but set them beyond a trial | Where the OpenTofu state lives. Without them it stays on the worker's disk and is lost with the pod |
 | `AZURE_TFSTATE_RESOURCE_GROUP` | no | Resource group of that storage account; defaults to `REDIS_RESOURCE_GROUP` |
+| `REDIS_APP_IDENTITY_RESOURCE_GROUP` | for `entra_id` links | Resource group, in the same subscription, where the scopes create the managed identities they publish: the scopes' `IAM.AZURE.RESOURCE_GROUP`. An identity published elsewhere is not granted |
 
 [`values.yaml`](./azure-managed-redis/values.yaml) can pin the resource group and the region; a value there
-wins over the environment. `entra_id` links need no setting: the identities come from the scopes.
+wins over the environment (and `app_identity_resource_group`, for `REDIS_APP_IDENTITY_RESOURCE_GROUP`).
 
 ## Install in your organization
 
@@ -184,6 +194,8 @@ module "managed_redis_requirements" {
               { name = "REDIS_RESOURCE_GROUP",          value = "<resource group>" },
               { name = "AZURE_TFSTATE_STORAGE_ACCOUNT", value = "<tfstate account>" },
               { name = "AZURE_TFSTATE_CONTAINER",       value = "<tfstate container>" },
+              # entra_id links: the scopes' IAM.AZURE.RESOURCE_GROUP
+              { name = "REDIS_APP_IDENTITY_RESOURCE_GROUP", value = "<resource group of the scopes' identities>" },
             ]
           }]
         }
@@ -249,7 +261,7 @@ The custom role also covers the access policy assignments an `entra_id` link mak
 
 And `Storage Blob Data Contributor` on the tfstate container, when used, and `Reader` on the resource group where
 the scopes create their managed identities, with `app_identities_resource_group_id` (an `entra_id` link reads
-each identity it grants, to check it exists with the published principal id).
+each identity it grants, to check it exists with the published principal id and tags).
 
 ## Local testing
 
