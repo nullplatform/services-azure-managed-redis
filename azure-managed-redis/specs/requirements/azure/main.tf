@@ -65,7 +65,7 @@ resource "azurerm_role_assignment" "tfstate" {
 }
 
 # entra_id authentication: a link reads each managed identity a scope published
-# (that it exists, with the published principal id) before granting it access to the instance.
+# (that it exists, with the published principal id and tags) before granting it access to the instance.
 resource "azurerm_role_assignment" "app_identities" {
   count = var.app_identities_resource_group_id == null ? 0 : 1
 

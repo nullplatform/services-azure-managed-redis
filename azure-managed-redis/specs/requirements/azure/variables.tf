@@ -86,7 +86,7 @@ variable "role_name" {
 }
 
 variable "app_identities_resource_group_id" {
-  description = "Resource id of the resource group where the scopes create their managed identities (the scopes' IAM.AZURE.RESOURCE_GROUP). Set it to offer entra_id links: the worker gets Reader there, to check each identity a link grants. Null when no link uses entra_id."
+  description = "Resource id of the resource group where the scopes create their managed identities (the scopes' IAM.AZURE.RESOURCE_GROUP, the worker's REDIS_APP_IDENTITY_RESOURCE_GROUP). Set it to offer entra_id links: the worker gets Reader there, to check each identity a link grants. Null when no link uses entra_id."
   type        = string
   default     = null
 
