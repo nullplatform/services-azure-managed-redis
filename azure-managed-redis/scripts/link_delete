@@ -6,22 +6,22 @@
 # - access_key: nothing to delete in Azure. The access key the application had is the
 #   instance's, shared with every access_key link, so it stays valid until the key is
 #   regenerated (README, Links).
-# - entra_id: revokes the access policy assignment of the application's identity, unless
-#   another active link of the service still uses that identity.
+# - entra_id: revokes the access policy assignment of each identity the link covers or
+#   granted, unless another active entra_id link of the service still holds or covers it.
 set -euo pipefail
 # shellcheck source=lib/context
 source "$SERVICE_PATH/scripts/lib/context"
 
 : "${LINK_ID:?LINK_ID is required}"
 
-# Whether the link was an entra_id one. What is revoked is not taken from these attributes:
-# below, the identity comes from the link's application and dimensions, its object id from Azure.
+# Whether the link was an entra_id one. What is revoked is derived again below, from the
+# scopes the link covers, together with the identities stored as granted by it.
 LINK_ATTRIBUTES=$(echo "$CONTEXT" | jq -c '.link.attributes // {}')
 # The authentication, else what an entra_id grant leaves on the link: when in doubt,
 # revoke rather than leave the identity's access behind.
 link_authentication() {
   echo "$LINK_ATTRIBUTES" | jq -r '.authentication // .redis_auth_mode //
-    (if (.redis_identity // "") != "" then "entra_id" else "" end)'
+    (if (.redis_identity // "") != "" or (.redis_identities // []) != [] then "entra_id" else "" end)'
 }
 if [ "$(link_authentication)" = "" ]; then
   LINK_ATTRIBUTES=$(np link read --id "$LINK_ID" --format json | jq -c '.attributes // {}') ||
@@ -39,26 +39,22 @@ source "$SERVICE_PATH/scripts/lib/tofu"
 # shellcheck source=lib/identity
 source "$SERVICE_PATH/scripts/lib/identity"
 
-validate_identity_settings
-# The identity is derived again from the link's application (its NRN) and dimensions, and
-# its object id read from Azure: the attributes stored on the link are not used for it.
-resolve_link_identity
+# What the link covers now, together with what it stored as granted: a scope may have gone
+# or changed its identity since the last link-update. When the scopes cannot be resolved
+# (the linked scope is gone, for instance), the stored identities are revoked alone.
+LINK_JSON=$(current_link)
+if ! COVERED=$(link_identities "$LINK_JSON" quiet); then
+  warn "could not resolve the scopes link $LINK_ID covers; revoking the identities it stored as granted"
+  COVERED='[]'
+fi
+CANDIDATES=$(jq -nc --argjson covered "$COVERED" --argjson stored "$(stored_identities "$LINK_JSON")" '
+  ($covered | map({name, principal_id, resource_id})) + $stored
+  | group_by(.principal_id)
+  | map(.[0] + {resource_id: (map(.resource_id | select(. != "")) | .[0] // "")})')
 
-SHARING=$(other_links_of_identity)
-if [ -n "$SHARING" ]; then
-  echo "Link $LINK_ID removed: $IDENTITY_NAME keeps its access, application $LINK_APPLICATION_ID is still linked in $IDENTITY_DIMENSION $LINK_ENVIRONMENT by link(s) $SHARING"
+if [ "$(echo "$CANDIDATES" | jq 'length')" -eq 0 ]; then
+  echo "Link $LINK_ID removed: it covers no identity, nothing to revoke"
   exit 0
 fi
-
-rc=0
-lookup_identity || rc=$?
-if [ "$rc" -eq 2 ]; then
-  # A deleted identity cannot sign in any more, so an assignment left for it grants nothing;
-  # the instance's delete removes it.
-  echo "Link $LINK_ID removed: managed identity $IDENTITY_NAME no longer exists, nothing to revoke"
-  exit 0
-fi
-
-run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" destroy "$(access_vars "$OBJECT_ID")" \
-  "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$OBJECT_ID")"
-echo "Link $LINK_ID removed: access of $IDENTITY_NAME ($OBJECT_ID) to $REDIS_NAME revoked"
+revoke_unless_covered "$CANDIDATES" keep
+echo "Link $LINK_ID removed"

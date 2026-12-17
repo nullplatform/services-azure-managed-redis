@@ -1,24 +1,24 @@
 variable "subscription_id" {
-  description = "Azure subscription of the application's managed identity"
+  description = "Azure subscription of the managed identity, from its published resource id"
   type        = string
 }
 
 variable "identity_name" {
-  description = "Managed identity of the application in the environment: np-<application id>-<environment>, as nullplatform/scopes names it with IAM.MODE azure"
+  description = "Name of the managed identity, from its published resource id"
   type        = string
 }
 
 variable "identity_resource_group_name" {
-  description = "Resource group of the application managed identities (IAM.AZURE.RESOURCE_GROUP of the scopes)"
+  description = "Resource group of the managed identity, from its published resource id"
   type        = string
 }
 
-variable "application_id" {
-  description = "The identity must carry it in its application_id tag"
+variable "principal_id" {
+  description = "Object id the scope published for the identity; Azure's must be the same"
   type        = string
-}
 
-variable "environment" {
-  description = "Lowercased; the identity must carry it in its environment tag"
-  type        = string
+  validation {
+    condition     = can(regex("^[0-9a-fA-F-]{36}$", var.principal_id))
+    error_message = "principal_id must be an object id (a UUID)."
+  }
 }

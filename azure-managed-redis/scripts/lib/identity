@@ -1,31 +1,47 @@
 #!/bin/bash
 # Sourced by the link scripts for an entra_id link, after lib/context and lib/tofu.
 #
-# The application signs in to Redis as its own managed identity: the one nullplatform/scopes
-# creates with IAM.MODE azure, named after the service account its pods run as,
-# np-<application id>-<environment>, in the resource group of the application identities.
-# Keep the naming in step with the scopes (k8s/utils/resolve_iam_role_name): the environment
-# is the value of the IAM.DIMENSION dimension (identity_dimension here), lowercased; it must
-# then be a DNS-1123 label, and the name at most 63 characters. Nothing is truncated.
+# An entra_id link grants Redis data access to the managed identities of the scopes it
+# covers, as each scope publishes it: a scope run by nullplatform/scopes with IAM.MODE
+# azure writes scope_identity ({name, principal_id, client_id, resource_id, ...}) into the
+# attributes of its service. Whether that identity is the scope's own or one shared by
+# several scopes is the scope's business: nothing here builds or checks identity names.
 #
-# What is granted or revoked is always derived from the platform (the link's application,
-# from its NRN, and its dimensions) and from Azure (the identity's object id, read and its
-# tags checked by the identity module), never from attributes stored on a link.
+# The scopes a link covers:
+# - a link to a scope: that scope, which must belong to the link's application;
+# - a link to dimensions: the application's scopes, not deleted, whose dimensions include
+#   every dimension of the link (values compared case-insensitively). A link without
+#   dimensions covers all of them.
 #
-# Azure keys an access policy assignment by the identity's object id, so links of the same
-# application and environment share one: its OpenTofu state is per identity, and an unlink
-# revokes it only when no other active entra_id link of the service has that application and
-# environment.
+# What is granted is always derived again from the platform (the scopes and what they
+# publish) and checked against Azure (the identity at the published resource id must exist
+# and have the published principal id). The identities stored on a link (redis_identities)
+# only say what it granted, so that a link-update or an unlink knows what to revoke.
+#
+# Azure keys an access policy assignment by the identity's object id, so links that cover
+# the same identity share one: its OpenTofu state is per principal id, and a revoke happens
+# only when no other active entra_id link of the service holds or covers that principal.
 # shellcheck disable=SC2034  # the variables are read by the scripts that source this file
 
 # shellcheck source=lib/links
 source "$SERVICE_PATH/scripts/lib/links"
 
-IDENTITY_NAME_MAX=63
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+# Azure's resource id of a user-assigned managed identity: subscription, resource group, name.
+IDENTITY_ID_RE='^/subscriptions/([0-9a-fA-F-]{36})/resource[Gg]roups/([-A-Za-z0-9._()]{1,90})/providers/[Mm]icrosoft\.[Mm]anaged[Ii]dentity/user[Aa]ssigned[Ii]dentities/([-A-Za-z0-9_]{3,128})$'
+
+warn() {
+  echo "WARNING: $*" >&2
+}
 
 # The ARM id of the assignment of <object id> on the service's instance.
 assignment_id() {
   printf '%s/databases/default/accessPolicyAssignments/%s' "$REDIS_ID" "$1"
+}
+
+# The OpenTofu state key of the grant of <object id>.
+access_state_key() {
+  printf '%s/access/%s' "$SERVICE_ID" "$1"
 }
 
 # The application id in <nrn>, or nothing.
@@ -33,108 +49,201 @@ application_of() {
   printf '%s' "$1" | jq -Rr 'capture("application=(?<id>[0-9]+)").id // ""'
 }
 
-# <environment> lowercased, or nothing when it cannot name an identity.
-normalize_environment() {
-  local env
-  env=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-  [[ "$env" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] && printf '%s' "$env"
-}
-
-# Sets LINK_APPLICATION_ID, LINK_ENVIRONMENT and IDENTITY_NAME for the link of this action,
-# from the link as the API holds it.
-resolve_link_identity() {
-  local link scope_id scope_out raw_environment
-
+# The link of this action as the API holds it, completed with the scope and dimensions of
+# the action's context when the API record leaves them out.
+current_link() {
+  local link
   link=$(np link read --id "$LINK_ID" --format json) || die "could not read link $LINK_ID"
-  LINK_APPLICATION_ID=$(application_of "$(printf '%s' "$link" | jq -r '.entity_nrn // ""')")
-  [[ "$LINK_APPLICATION_ID" =~ ^[0-9]+$ ]] || die "could not resolve the application of link $LINK_ID"
-
-  # The link's dimensions, else those of the scope it is linked to.
-  raw_environment=$(printf '%s' "$link" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""')
-  [ -n "$raw_environment" ] || raw_environment=$(echo "$CONTEXT" | jq -r --arg d "$IDENTITY_DIMENSION" \
-    '.link.dimensions[$d] // .link.scope.dimensions[$d] // ""')
-  scope_id=$(printf '%s' "$link" | jq -r '.scope_id // .scope.id // "" | tostring')
-  if [ -z "$raw_environment" ] && [ -n "$scope_id" ]; then
-    [[ "$scope_id" =~ ^[0-9]+$ ]] || die "invalid scope id '$scope_id' on link $LINK_ID"
-    scope_out=$(np scope read --id "$scope_id" --format json) || die "could not read scope $scope_id of link $LINK_ID"
-    raw_environment=$(printf '%s' "$scope_out" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""')
-  fi
-  [ -n "$raw_environment" ] ||
-    die "link $LINK_ID has no '$IDENTITY_DIMENSION' dimension: with entra_id authentication the application signs in as its identity per '$IDENTITY_DIMENSION', so link the service to that dimension, or to a scope that has it"
-
-  LINK_ENVIRONMENT=$(normalize_environment "$raw_environment") ||
-    die "'$IDENTITY_DIMENSION' value '$raw_environment' of link $LINK_ID is not a valid Kubernetes name once lowercased, so no scope names an identity after it"
-  IDENTITY_NAME="np-$LINK_APPLICATION_ID-$LINK_ENVIRONMENT"
-  [ "${#IDENTITY_NAME}" -le "$IDENTITY_NAME_MAX" ] ||
-    die "identity name '$IDENTITY_NAME' of link $LINK_ID has more than $IDENTITY_NAME_MAX characters"
+  printf '%s' "$link" | jq -c --argjson ctx "$(echo "$CONTEXT" | jq -c '.link // {}')" '
+    . + {scope_id: (.scope_id // .scope.id // $ctx.scope_id // $ctx.scope.id),
+         dimensions: (if ((.dimensions // {}) | length) > 0 then .dimensions else ($ctx.dimensions // {}) end)}'
 }
 
-# Sets OBJECT_ID to the principal id of the identity IDENTITY_NAME, read from Azure, with
-# its application_id and environment tags checked. Returns 2 when the identity does not exist.
+# The scope id of <link json>: its scope, else the scope level of its NRN; nothing for a
+# link to dimensions.
+scope_of_link() {
+  printf '%s' "$1" | jq -r '
+    (.scope_id // .scope.id // "" | tostring) as $s
+    | if $s != "" then $s else ((.entity_nrn // "") | capture("scope=(?<id>[0-9]+)").id // "") end'
+}
+
+# Prints the scopes <link json> covers as a JSON array. On failure, prints why on stderr
+# and returns 1.
+covered_scopes() {
+  local link="$1" lid app scope_id out scope_app dims
+  lid=$(printf '%s' "$link" | jq -r '.id // ""')
+  app=$(application_of "$(printf '%s' "$link" | jq -r '.entity_nrn // ""')")
+  if ! [[ "$app" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: could not resolve the application of link $lid" >&2
+    return 1
+  fi
+  scope_id=$(scope_of_link "$link")
+
+  if [ -n "$scope_id" ]; then
+    if ! [[ "$scope_id" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: invalid scope id '$scope_id' on link $lid" >&2
+      return 1
+    fi
+    out=$(np scope read --id "$scope_id" --format json 2>&1) || {
+      echo "ERROR: could not read scope $scope_id of link $lid: $out" >&2
+      return 1
+    }
+    # Only a scope of the linking application.
+    scope_app=$(printf '%s' "$out" | jq -r '(.application_id // "" | tostring) as $a
+      | if $a != "" then $a else ((.nrn // "") | capture("application=(?<id>[0-9]+)").id // "") end' 2>/dev/null) || scope_app=""
+    if [ "$scope_app" != "$app" ]; then
+      echo "ERROR: scope $scope_id of link $lid belongs to application '$scope_app', not $app" >&2
+      return 1
+    fi
+    printf '%s' "$out" | jq -c '[.]'
+    return 0
+  fi
+
+  out=$(np scope list --application-id "$app" --all --limit 200 --format json 2>&1) || {
+    echo "ERROR: could not list the scopes of application $app for link $lid: $out" >&2
+    return 1
+  }
+  dims=$(printf '%s' "$link" | jq -c '.dimensions // {} | if type == "object" then . else {} end')
+  printf '%s' "$out" | jq -c --argjson dims "$dims" '
+    (if type == "array" then . elif type == "object" and (.results | type) == "array" then .results
+     else error("unexpected np scope list output") end)
+    | [.[] | select((.status // "" | IN("deleted", "deleting")) | not)
+        | select(. as $s | all($dims | to_entries[];
+            (($s.dimensions // {})[.key] // "" | tostring | ascii_downcase) == (.value | tostring | ascii_downcase)))]' || {
+    echo "ERROR: could not read the scopes of application $app for link $lid" >&2
+    return 1
+  }
+}
+
+# Prints the scope_identity <scope json> publishes in the attributes of its service, or
+# nothing when it publishes none. On failure to read the service, returns 1.
+published_identity() {
+  local scope="$1" scope_id instance_id svc
+  scope_id=$(printf '%s' "$scope" | jq -r '.id // "" | tostring')
+  instance_id=$(printf '%s' "$scope" | jq -r '.instance_id // ""')
+  [ -n "$instance_id" ] || return 0
+  svc=$(np service read --id "$instance_id" --format json 2>&1) || {
+    echo "ERROR: could not read the service of scope $scope_id: $svc" >&2
+    return 1
+  }
+  printf '%s' "$svc" | jq -c '.attributes.scope_identity // empty | select(type == "object")' 2>/dev/null || true
+}
+
+# Prints the distinct identities the scopes covered by <link json> publish, as a JSON array
+# of {name, principal_id, resource_id, scopes}, principal ids lowercased. A scope that
+# publishes no identity, or one without principal_id or resource_id, is left out with a
+# warning; one with a malformed value fails. With <quiet> set, nothing is warned and a
+# malformed value is left out instead: used to know what other links cover, never to grant.
+# On failure, prints why on stderr and returns 1.
+link_identities() {
+  local link="$1" quiet="${2:-}" scopes scope sid ident principal resource name found=()
+  scopes=$(covered_scopes "$link") || return 1
+  while IFS= read -r scope; do
+    [ -n "$scope" ] || continue
+    sid=$(printf '%s' "$scope" | jq -r '.id // "" | tostring')
+    ident=$(published_identity "$scope") || return 1
+    [ -n "$ident" ] || ident='{}'
+    principal=$(printf '%s' "$ident" | jq -r '.principal_id // "" | tostring')
+    resource=$(printf '%s' "$ident" | jq -r '.resource_id // "" | tostring')
+    if [ -z "$principal" ] || [ -z "$resource" ]; then
+      [ -n "$quiet" ] ||
+        warn "scope $sid publishes no Azure managed identity (scope_identity with principal_id and resource_id): it is not granted. It needs IAM.MODE azure, and an update of the scope if it was created before; then update this link"
+      continue
+    fi
+    if ! [[ "$principal" =~ $UUID_RE ]] || ! [[ "$resource" =~ $IDENTITY_ID_RE ]]; then
+      if [ -n "$quiet" ]; then
+        continue
+      fi
+      echo "ERROR: scope $sid publishes a scope_identity whose principal_id is not an object id or whose resource_id is not a user-assigned managed identity: '$principal', '$resource'" >&2
+      return 1
+    fi
+    # The published name, else the one in the resource id: only for messages.
+    name=$(printf '%s' "$ident" | jq -r '.name // "" | tostring')
+    [ -n "$name" ] || name="${resource##*/}"
+    found+=("$(jq -nc --arg n "$name" --arg p "$principal" --arg r "$resource" --arg s "$sid" \
+      '{name: $n, principal_id: ($p | ascii_downcase), resource_id: $r, scopes: [$s]}')")
+  done < <(printf '%s' "$scopes" | jq -c '.[]')
+
+  printf '%s\n' "${found[@]+"${found[@]}"}" | jq -sc '
+    group_by(.principal_id)
+    | map(.[0] + {scopes: (map(.scopes[]) | unique)})'
+}
+
+# Prints the identities <link json> holds a grant for, from its stored attributes, as a
+# JSON array of {name, principal_id, resource_id}. Links made before redis_identities
+# stored their single identity's object id in redis_user (and its name in redis_identity).
+stored_identities() {
+  printf '%s' "$1" | jq -c '.attributes // {} |
+    ([(.redis_identities // [])[]? | select(type == "object")
+       | {name: (.name // ""), principal_id: (.principal_id // "" | tostring | ascii_downcase), resource_id: (.resource_id // "")}]
+     + (if (.redis_user // "") != "" then [{name: (.redis_identity // ""), principal_id: (.redis_user | ascii_downcase), resource_id: ""}] else [] end))
+    | map(select(.principal_id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")))
+    | unique_by(.principal_id)'
+}
+
+# Prints, one per line and lowercased, the principal ids that the other active entra_id
+# links of the service hold (their stored identities) or cover now (resolved as above).
+# Both count: an identity is kept while any other link granted it or would grant it.
+# Every entra_id link of the service counts, whatever its application. On failure, prints
+# why on stderr and returns 1: when unsure, nothing is revoked.
+principals_of_other_links() {
+  local all links link resolved ids=()
+  all=$(service_links "$SERVICE_ID") || return 1
+  links=$(printf '%s' "$all" | jq -c --arg self "$LINK_ID" '.[]
+    | select(.id != $self)
+    | select(.status as $s | ["archived", "archiving", "failed", "cancelled"] | index($s) | not)
+    | select((.attributes.authentication // .attributes.redis_auth_mode // "") == "entra_id")') || {
+    echo "ERROR: could not read the links of service $SERVICE_ID" >&2
+    return 1
+  }
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    ids+=("$(stored_identities "$link" | jq -r '.[].principal_id')")
+    resolved=$(link_identities "$link" quiet) || {
+      echo "ERROR: could not resolve what link $(printf '%s' "$link" | jq -r '.id') of service $SERVICE_ID covers" >&2
+      return 1
+    }
+    ids+=("$(printf '%s' "$resolved" | jq -r '.[].principal_id')")
+  done <<<"$links"
+  printf '%s\n' "${ids[@]+"${ids[@]}"}" | sed '/^$/d' | sort -u
+}
+
+# Checks in Azure that the identity at <resource id> exists and has <principal id>.
+# Returns 2 when it does not exist, 3 when its principal id is another one.
+LOOKUP_INITIALIZED=""
 lookup_identity() {
-  local work out
+  local resource="$1" principal="$2" work out
+  [[ "$resource" =~ $IDENTITY_ID_RE ]] || die "invalid managed identity resource id '$resource'"
   work="$SERVICE_PATH/output/work/${SERVICE_ID}/${ACTION_ID:-local}/identity"
-  rm -rf "$work"
-  mkdir -p "$work"
-  cp "$SERVICE_PATH/identity"/*.tf "$work/"
+  if [ -z "$LOOKUP_INITIALIZED" ]; then
+    rm -rf "$work"
+    mkdir -p "$work"
+    cp "$SERVICE_PATH/identity"/*.tf "$work/"
+  fi
   jq -n \
-    --arg subscription_id "$SUBSCRIPTION_ID" \
-    --arg identity_name "$IDENTITY_NAME" \
-    --arg identity_resource_group_name "$APP_IDENTITY_RESOURCE_GROUP" \
-    --arg application_id "$LINK_APPLICATION_ID" \
-    --arg environment "$LINK_ENVIRONMENT" \
+    --arg subscription_id "${BASH_REMATCH[1]}" \
+    --arg identity_resource_group_name "${BASH_REMATCH[2]}" \
+    --arg identity_name "${BASH_REMATCH[3]}" \
+    --arg principal_id "$principal" \
     '{subscription_id: $subscription_id, identity_name: $identity_name,
-      identity_resource_group_name: $identity_resource_group_name,
-      application_id: $application_id, environment: $environment}' >"$work/terraform.tfvars.json"
+      identity_resource_group_name: $identity_resource_group_name, principal_id: $principal_id}' >"$work/terraform.tfvars.json"
 
   ensure_tofu
-  tofu -chdir="$work" init -input=false -no-color >/dev/null || die "could not initialize the identity lookup"
-  if ! out=$(tofu -chdir="$work" plan -input=false -no-color -out=lookup.tfplan 2>&1); then
+  # One init per action: the identities differ only in their variables.
+  if [ -z "$LOOKUP_INITIALIZED" ]; then
+    tofu -chdir="$work" init -input=false -no-color >/dev/null || die "could not initialize the identity lookup"
+    LOOKUP_INITIALIZED=true
+  fi
+  if ! out=$(tofu -chdir="$work" plan -input=false -no-color 2>&1); then
     if grep -qiE 'was not found|ResourceNotFound|StatusCode=404' <<<"$out"; then
       return 2
     fi
-    echo "$out" >&2
-    die "could not read managed identity $IDENTITY_NAME in $APP_IDENTITY_RESOURCE_GROUP"
-  fi
-  OBJECT_ID=$(tofu -chdir="$work" show -json lookup.tfplan | jq -r '.planned_values.outputs.principal_id.value // ""')
-  [[ "$OBJECT_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "managed identity $IDENTITY_NAME has no principal id"
-}
-
-# The environment of <link json> as resolve_link_identity derives it: its dimension, else the
-# dimension of the scope it is linked to. Lowercased; empty when it has none or it is not valid.
-environment_of_link() {
-  local link="$1" raw scope_id
-  raw=$(printf '%s' "$link" | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""')
-  scope_id=$(printf '%s' "$link" | jq -r '.scope_id // .scope.id // "" | tostring')
-  if [ -z "$raw" ] && [[ "$scope_id" =~ ^[0-9]+$ ]]; then
-    raw=$(np scope read --id "$scope_id" --format json | jq -r --arg d "$IDENTITY_DIMENSION" '.dimensions[$d] // ""') ||
-      die "could not read scope $scope_id of a link of service $SERVICE_ID"
-  fi
-  [ -z "$raw" ] || normalize_environment "$raw" || true
-}
-
-# The ids of the other active entra_id links of the service whose application and environment
-# are the ones of IDENTITY_NAME. Application and environment come from each link's NRN and
-# dimensions (or its scope's), the same derivation as the grant. An access_key link does not
-# count: it holds no grant, and its own unlink revokes nothing.
-other_links_of_identity() {
-  local all links link ids=()
-  all=$(service_links "$SERVICE_ID") || exit 1
-  links=$(printf '%s' "$all" |
-    jq -c --arg self "$LINK_ID" --arg app "$LINK_APPLICATION_ID" '.[]
-      | select(.id != $self)
-      | select(.status as $s | ["archived", "archiving", "failed", "cancelled"] | index($s) | not)
-      | select((.attributes.authentication // .attributes.redis_auth_mode // "") == "entra_id")
-      | select(((.entity_nrn // "") | capture("application=(?<id>[0-9]+)").id // "") == $app)') ||
-    die "could not list the links of service $SERVICE_ID"
-  while IFS= read -r link; do
-    [ -n "$link" ] || continue
-    if [ "$(environment_of_link "$link")" = "$LINK_ENVIRONMENT" ]; then
-      ids+=("$(printf '%s' "$link" | jq -r '.id')")
+    if grep -qF 'Resource postcondition failed' <<<"$out"; then
+      return 3
     fi
-  done <<<"$links"
-  local IFS=','
-  printf '%s' "${ids[*]+"${ids[*]}"}"
+    echo "$out" >&2
+    die "could not read managed identity $resource"
+  fi
 }
 
 # The tofu variables of the access module.
@@ -144,4 +253,55 @@ access_vars() {
     --arg managed_redis_id "$REDIS_ID" \
     --arg object_id "$1" \
     '{subscription_id: $subscription_id, managed_redis_id: $managed_redis_id, object_id: $object_id}'
+}
+
+# Grants <object id> data access. Another link of the same identity, or this link before a
+# link-update, may have made the assignment: it is imported when the state does not have
+# it (a no-op when Azure has none). A plan that would delete an assignment is refused.
+grant_identity() {
+  TOFU_FORBID_REPLACE=true run_tofu access "$(access_state_key "$1")" apply "$(access_vars "$1")" \
+    "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$1")"
+}
+
+# Revokes the access of each identity in <identities json> ({name, principal_id,
+# resource_id}) that no other active entra_id link of the service holds or covers. An
+# identity that no longer exists in Azure, or whose resource id now holds another
+# principal, cannot sign in any more: an assignment left for it grants nothing, and the
+# instance's delete removes it.
+#
+# When what the other links need cannot be told, nothing is revoked: with <on_unknown>
+# "fail" the action fails (a link-update, which can run again), with "keep" it goes on
+# with a warning (an unlink, which must not be blocked by another link).
+revoke_unless_covered() {
+  local candidates="$1" on_unknown="${2:-fail}" kept identity principal resource name rc
+  [ "$(printf '%s' "$candidates" | jq 'length')" -gt 0 ] || return 0
+  if ! kept=$(principals_of_other_links); then
+    if [ "$on_unknown" = "keep" ]; then
+      warn "could not tell which identities other links of service $SERVICE_ID still need, so none was revoked: $(printf '%s' "$candidates" | jq -r '[.[] | "\(.name) (\(.principal_id))"] | join(", ")')"
+      return 0
+    fi
+    die "could not tell which identities other links of service $SERVICE_ID still need; nothing was revoked"
+  fi
+  while IFS= read -r identity; do
+    [ -n "$identity" ] || continue
+    principal=$(printf '%s' "$identity" | jq -r '.principal_id')
+    resource=$(printf '%s' "$identity" | jq -r '.resource_id')
+    name=$(printf '%s' "$identity" | jq -r '.name // "" | if . == "" then "identity" else . end')
+    if grep -qxF "$principal" <<<"$kept"; then
+      echo "Link $LINK_ID: $name ($principal) keeps its access, another link of the service still holds or covers it"
+      continue
+    fi
+    # Links made before redis_identities stored no resource id: revoke by object id alone.
+    if [ -n "$resource" ]; then
+      rc=0
+      lookup_identity "$resource" "$principal" || rc=$?
+      if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+        echo "Link $LINK_ID: $name ($principal) no longer exists in Azure, nothing to revoke"
+        continue
+      fi
+    fi
+    run_tofu access "$(access_state_key "$principal")" destroy "$(access_vars "$principal")" \
+      "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$principal")"
+    echo "Link $LINK_ID: access of $name ($principal) to $REDIS_NAME revoked"
+  done < <(printf '%s' "$candidates" | jq -c '.[]')
 }
