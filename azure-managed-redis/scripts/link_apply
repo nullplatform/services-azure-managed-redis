@@ -6,8 +6,9 @@
 #
 # - access_key: the secret _AUTH, the instance's primary access key. Managed Redis keys
 #   belong to the instance, not to a link, so unlinking does not revoke it (README, Links).
-# - entra_id: _USER, the object id of the application's managed identity, which this link
-#   grants data access on the instance (README, Entra ID). No secret is handed over.
+# - entra_id: no secret and no user. The link grants data access on the instance to the
+#   managed identities the scopes it covers publish (README, Entra ID); the application
+#   signs in as its own identity, with the object id of its token as the Redis user.
 set -euo pipefail
 # shellcheck source=lib/context
 source "$SERVICE_PATH/scripts/lib/context"
@@ -25,7 +26,8 @@ if [ "$ACTION_TYPE" = "create" ]; then
     '.parameters.authentication // .parameters.attributes.authentication // .link.attributes.authentication // "access_key"')
 else
   LINK_AUTHENTICATION=$(echo "$CONTEXT" | jq -r '.link.attributes |
-    .authentication // .redis_auth_mode // (if (.redis_identity // "") != "" then "entra_id" else "access_key" end)')
+    .authentication // .redis_auth_mode //
+    (if (.redis_identity // "") != "" or (.redis_identities // []) != [] then "entra_id" else "access_key" end)')
 fi
 [[ "$LINK_AUTHENTICATION" =~ ^(access_key|entra_id)$ ]] ||
   die "authentication must be access_key or entra_id, got '$LINK_AUTHENTICATION'"
@@ -51,28 +53,52 @@ source "$SERVICE_PATH/scripts/lib/tofu"
 source "$SERVICE_PATH/scripts/lib/identity"
 
 validate_identity_settings
-resolve_link_identity
-echo "Link $LINK_ID: application $LINK_APPLICATION_ID, $IDENTITY_DIMENSION $LINK_ENVIRONMENT, identity $IDENTITY_NAME in $APP_IDENTITY_RESOURCE_GROUP"
+LINK_JSON=$(current_link)
+LINK_APPLICATION_ID=$(application_of "$(echo "$LINK_JSON" | jq -r '.entity_nrn // ""')")
+IDENTITIES=$(link_identities "$LINK_JSON") || die "could not resolve the identities link $LINK_ID grants"
+COUNT=$(echo "$IDENTITIES" | jq 'length')
+echo "Link $LINK_ID: covers $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies)$(echo "$IDENTITIES" |
+  jq -r 'if length > 0 then ": " + ([.[] | "\(.name) (\(.principal_id), scope \(.scopes | join(", ")))"] | join("; ")) else "" end')"
+if [ "$COUNT" -eq 0 ]; then
+  warn "link $LINK_ID covers no scope that publishes an Azure managed identity, so nothing is granted. Create the application's scopes with IAM.MODE azure (or update the existing ones), then update this link"
+fi
 
-rc=0
-lookup_identity || rc=$?
-[ "$rc" -ne 2 ] ||
-  die "managed identity $IDENTITY_NAME does not exist in $APP_IDENTITY_RESOURCE_GROUP: deploy a scope of application $LINK_APPLICATION_ID in $IDENTITY_DIMENSION $LINK_ENVIRONMENT with IAM.MODE azure first, which creates it"
+# Each identity must exist in Azure at the published resource id, with the published
+# principal id and the tags of the link's application (and of a scope that published it, if
+# it is a scope's own), before anything is granted.
+while IFS= read -r identity; do
+  [ -n "$identity" ] || continue
+  resource=$(echo "$identity" | jq -r '.resource_id')
+  principal=$(echo "$identity" | jq -r '.principal_id')
+  scopes=$(echo "$identity" | jq -r '.scopes | join(", ")')
+  rc=0
+  lookup_identity "$resource" "$principal" "$LINK_APPLICATION_ID" "$(echo "$identity" | jq -c '.scopes')" || rc=$?
+  [ "$rc" -ne 2 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, does not exist in Azure: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 3 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, does not have the published principal id $principal: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 4 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, is not tagged as an identity of application $LINK_APPLICATION_ID (application_id) and of those scopes (scope_id): it is not granted"
+done < <(echo "$IDENTITIES" | jq -c '.[]')
 
-# Another link of the same identity, or this link before a link-update, may have made the
-# assignment: it is imported when the state was lost (a no-op when Azure has none). Its id
-# is the identity's own object id, read from Azure above. A plan that would delete an
-# assignment is refused.
-export TOFU_FORBID_REPLACE=true
-run_tofu access "$SERVICE_ID/access/$IDENTITY_NAME" apply "$(access_vars "$OBJECT_ID")" \
-  "azurerm_managed_redis_access_policy_assignment.this=$(assignment_id "$OBJECT_ID")"
+while IFS= read -r principal; do
+  [ -n "$principal" ] || continue
+  grant_identity "$principal"
+done < <(echo "$IDENTITIES" | jq -r '.[].principal_id')
 
+# What this link granted before and no longer covers (a scope gone, the link's dimensions
+# or the scope's identity changed), unless another link still holds or covers it.
+STALE=$(stored_identities "$LINK_JSON" | jq -c --argjson current "$IDENTITIES" \
+  '[.[] | select(.principal_id as $p | $current | map(.principal_id) | index($p) | not)]')
+revoke_unless_covered "$STALE" fail
+
+# Not exported: only what to revoke on a later link-update or unlink.
+GRANTED=$(echo "$IDENTITIES" | jq -c 'map({name, principal_id, resource_id})')
 ATTRS=$(jq -n \
   --arg host "$REDIS_HOST" \
   --arg port "$REDIS_PORT" \
-  --arg user "$OBJECT_ID" \
-  --arg identity "$IDENTITY_NAME" \
+  --argjson identities "$GRANTED" \
   '{authentication: "entra_id", redis_host: $host, redis_port: $port, redis_tls: "true",
-    redis_auth_mode: "entra_id", redis_user: $user, redis_identity: $identity}')
-np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
-echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth_mode=entra_id redis_user=$OBJECT_ID ($IDENTITY_NAME)"
+    redis_auth_mode: "entra_id", redis_identities: $identities}')
+store_link_attributes "$ATTRS"
+echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth_mode=entra_id, $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies) granted"

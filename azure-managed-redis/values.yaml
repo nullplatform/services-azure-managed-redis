@@ -14,12 +14,8 @@ resource_group_name: ""
 # then the resource group's region.
 location: ""
 
-# entra_id links only. Resource group of the application managed identities: the
-# scopes' IAM.AZURE.RESOURCE_GROUP (nullplatform/scopes, IAM.MODE azure). Otherwise from
-# $REDIS_APP_IDENTITY_RESOURCE_GROUP. A link of a service with entra_id fails without it.
+# entra_id links only. Resource group, in the worker's subscription, of the managed
+# identities the scopes publish: the scopes' IAM.AZURE.RESOURCE_GROUP (nullplatform/scopes,
+# IAM.MODE azure). Otherwise from $REDIS_APP_IDENTITY_RESOURCE_GROUP. An entra_id link
+# fails without it, and an identity published in another resource group is not granted.
 app_identity_resource_group: ""
-
-# entra_id links only. The dimension whose value names the application's identity,
-# np-<application id>-<value>: the scopes' IAM.DIMENSION. Otherwise from
-# $REDIS_IDENTITY_DIMENSION, then "environment".
-identity_dimension: ""
