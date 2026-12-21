@@ -1,0 +1,27 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# link / link-update: hands the instance's connection to the linked application through the
+# link's exported attributes. nullplatform injects <SLUG>_REDIS_HOST, _PORT, _TLS and the
+# secret _AUTH, and removes them on unlink.
+#
+# Every application gets the instance's primary access key: Managed Redis keys belong
+# to the instance, not to a link, so unlinking does not revoke it (README, Links).
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+
+: "${LINK_ID:?LINK_ID is required}"
+
+REDIS_HOST=$(echo "$STORED" | jq -r '.redis_host // empty')
+REDIS_PORT=$(echo "$STORED" | jq -r '.redis_port // empty')
+REDIS_AUTH=$(echo "$STORED" | jq -r '.redis_access_key // empty')
+[ -n "$REDIS_HOST" ] && [ -n "$REDIS_PORT" ] || die "the service has no redis_host yet; wait for its creation to finish"
+[ -n "$REDIS_AUTH" ] || die "the service has no access key stored; run an update of the service to store it again"
+
+ATTRS=$(jq -n \
+  --arg host "$REDIS_HOST" \
+  --arg port "$REDIS_PORT" \
+  --arg auth "$REDIS_AUTH" \
+  '{redis_host: $host, redis_port: $port, redis_tls: "true", redis_auth: $auth}')
+np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
+echo "Link $LINK_ID: redis_host=$REDIS_HOST redis_port=$REDIS_PORT redis_tls=true redis_auth=****"
