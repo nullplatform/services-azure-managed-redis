@@ -9,7 +9,7 @@ variable "managed_redis_id" {
 }
 
 variable "object_id" {
-  description = "Object id of the application's managed identity, as the identity module read it from Azure"
+  description = "Object id of a scope's managed identity, as the scope published it and the identity module checked it in Azure"
   type        = string
 
   validation {

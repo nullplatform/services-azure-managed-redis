@@ -64,8 +64,8 @@ resource "azurerm_role_assignment" "tfstate" {
   depends_on = [terraform_data.identity_choice]
 }
 
-# entra_id authentication: a link looks up the application's managed identity
-# (its principal id and its tags) before granting it access to the instance.
+# entra_id authentication: a link reads each managed identity a scope published
+# (that it exists, with the published principal id and tags) before granting it access to the instance.
 resource "azurerm_role_assignment" "app_identities" {
   count = var.app_identities_resource_group_id == null ? 0 : 1
 

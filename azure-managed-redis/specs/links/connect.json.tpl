@@ -19,7 +19,7 @@
         "authentication": {
           "type": "string",
           "title": "Authentication",
-          "description": "How the application signs in. access_key: it gets the instance's access key, shared by every access_key link. entra_id: it signs in as its own managed identity (its scopes need IAM.MODE azure) and gets no secret. Fixed after linking",
+          "description": "How the application signs in. access_key: it gets the instance's access key, shared by every access_key link. entra_id: the managed identities of the scopes the link covers get access (the scopes need IAM.MODE azure) and no secret is handed over. Fixed after linking",
           "enum": ["access_key", "entra_id"],
           "default": "access_key",
           "editableOn": ["create"],
@@ -55,28 +55,27 @@
         "redis_auth_mode": {
           "type": "string",
           "title": "Authentication",
-          "description": "The link's authentication, for the application: access_key (the password is <SERVICE_SLUG>_REDIS_AUTH) or entra_id (sign in as the application's managed identity, user <SERVICE_SLUG>_REDIS_USER, with an Entra ID token). Exported as <SERVICE_SLUG>_REDIS_AUTH_MODE",
+          "description": "The link's authentication, for the application: access_key (the password is <SERVICE_SLUG>_REDIS_AUTH) or entra_id (sign in with an Entra ID token of the scope's managed identity, the token's object id as the user). Exported as <SERVICE_SLUG>_REDIS_AUTH_MODE",
           "export": true,
           "visibleOn": ["read"],
           "editableOn": [],
           "order": 4
         },
-        "redis_user": {
-          "type": "string",
-          "title": "Redis user",
-          "description": "With entra_id authentication: the object id of the application's managed identity, the user it signs in as. Exported as <SERVICE_SLUG>_REDIS_USER",
-          "export": true,
+        "redis_identities": {
+          "type": "array",
+          "title": "Managed identities",
+          "description": "With entra_id authentication: the managed identities this link granted data access, as the scopes it covers publish them. Not exported: kept to know what to revoke on a link update or unlink",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string"},
+              "principal_id": {"type": "string"},
+              "resource_id": {"type": "string"}
+            }
+          },
           "visibleOn": ["read"],
           "editableOn": [],
           "order": 5
-        },
-        "redis_identity": {
-          "type": "string",
-          "title": "Managed identity",
-          "description": "With entra_id authentication: the managed identity granted access, np-<application id>-<environment>",
-          "visibleOn": ["read"],
-          "editableOn": [],
-          "order": 6
         },
         "redis_auth": {
           "type": "string",
@@ -86,7 +85,7 @@
           "secret": true,
           "visibleOn": [],
           "editableOn": [],
-          "order": 7
+          "order": 6
         }
       }
     },
