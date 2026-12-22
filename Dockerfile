@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Worker image: the bridge runs the entrypoint on every action. Add the tools your steps need.
-FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.9
+FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.11
 
 # OpenTofu, pinned. Keep TOFU_VERSION in sync with TOFU_VERSION_FALLBACK in scripts/lib/tofu.
 ARG TOFU_VERSION=1.13.11
