@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0](https://github.com/nullplatform/services-azure-managed-redis/compare/v1.0.0...v1.1.0) (2026-12-22)
+
+
+### Features
+
+* choose access key or Entra ID authentication per link ([21d3e69](https://github.com/nullplatform/services-azure-managed-redis/commit/21d3e69354aa179dc7ca7608dc05fbced0be8a63))
+* grant entra_id links the identities their scopes publish ([7d327aa](https://github.com/nullplatform/services-azure-managed-redis/commit/7d327aada6a71ae7f6ae5fad6d592b40bb1b0bcc))
+
 ## 1.0.0 (2026-12-21)
 
 
