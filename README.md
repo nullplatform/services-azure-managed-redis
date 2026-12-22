@@ -32,12 +32,72 @@ delivers `ORDERS_CACHE_REDIS_HOST`:
 | `<SLUG>_REDIS_HOST` | `<name>.<region>.redis.azure.net` |
 | `<SLUG>_REDIS_PORT` | The database port (`10000`) |
 | `<SLUG>_REDIS_TLS` | `true`: connect with TLS (`rediss://`) |
-| `<SLUG>_REDIS_AUTH` | The instance's **primary access key**, as a secret variable |
+| `<SLUG>_REDIS_AUTH_MODE` | `access_key` or `entra_id`, the link's authentication |
+| `<SLUG>_REDIS_AUTH` | `access_key` only: the instance's **primary access key**, as a secret variable |
+
+Each link chooses how its application signs in, when it is created (**Authentication**; a link-update keeps
+it): `access_key` (the default) hands over the instance's access key, `entra_id` grants the managed
+identities of the application's scopes and hands over no secret (see [Entra ID](#entra-id)). Both work on the same instance,
+so links of different applications can use either.
 
 **The access key is shared.** Managed Redis keys belong to the instance, not to a link: every linked
 application gets the same key, and unlinking removes the variables but does not revoke it. To cut an
 application off at once, regenerate the key in Azure and run an update of the service, then a
 link-update of the remaining links, so they get the new key.
+
+### Entra ID
+
+An `entra_id` link grants the **managed identities of the scopes it covers** data access to the instance
+(an access policy assignment of the `default` policy on its database). Nothing secret is handed over: the
+application gets a token for `https://redis.azure.com/.default` as its scope's identity (the pod's
+`AZURE_CLIENT_ID`) and signs in with `AUTH <object id> <token>`, where the user is the object id (`oid`
+claim) of that token, renewing it before it expires. The Entra ID support of the Redis client libraries
+(for example `redis-entraid` or `Microsoft.Azure.StackExchangeRedis`) does all of it. The link exports no
+user: a link can cover scopes that run as different identities.
+
+The scopes a link covers:
+
+- a link to a **scope**: that scope, which must belong to the link's application;
+- a link to **dimensions**: the application's scopes, not deleted, whose dimensions include every dimension
+  of the link (values compared case-insensitively). A link without dimensions covers all of them.
+
+Each scope run by [nullplatform/scopes](https://github.com/nullplatform/scopes) with `IAM.MODE azure`
+publishes its managed identity in the `scope_identity` attribute of its service (`principal_id`,
+`resource_id`, ...). Whether it is the scope's own identity or one shared by several scopes is up to the
+scope, and so is its name: the link never builds or checks identity names. It takes what is published and,
+before granting it, checks that:
+
+- the value comes from the scope's own service (the service's entity is that scope);
+- the identity is in the resource group of the scopes' identities (`REDIS_APP_IDENTITY_RESOURCE_GROUP`, the
+  scopes' `IAM.AZURE.RESOURCE_GROUP`) in the worker's subscription;
+- in Azure, the identity exists at that `resource_id` with that `principal_id`, and carries the tags the scopes
+  put on their identities: `application_id` of the link's application and, on a scope's own identity,
+  `scope_id` of a scope that published it.
+
+So:
+
+- the application's scopes run with `IAM.MODE azure`; a scope that publishes no identity (another IAM mode,
+  or a scope created before it published one, until its next update) is left out with a warning;
+- the link fails when a published identity fails any of those checks (for one that was recreated, update
+  the scope so it publishes its current identity, then the link);
+- a link that covers no scope with an identity grants nothing and does not fail. A **scope created after the
+  link** gets access on the **next update of the link**;
+- the worker reads the identities: it needs `Reader` where the scopes create them (below);
+- a link-update grants what the link covers now and revokes what it granted before and no longer covers;
+  unlinking revokes what it covers or granted. In both cases an identity keeps its access while another
+  active `entra_id` link of the service granted it or covers it.
+
+Entra ID sign-in is always on in Managed Redis; the access keys stay on too, for the `access_key` links. So
+an `entra_id` link does not make the instance keyless: whoever holds the key of an `access_key` link (or
+can read it in Azure) still gets in.
+
+What a link grants is always derived again from the scopes it covers and checked in Azure. The link stores,
+without exporting it, the identities it granted (`redis_identities`), only to know what to revoke later. It also
+writes them as the results of its action, since nullplatform writes an action's results over the link's attributes
+when the action ends. The
+OpenTofu state of each grant is per identity (key `azure-managed-redis/<service id>/access/<principal id>.tfstate`;
+an assignment Azure already has is imported, not created again), and an apply that would delete an
+assignment is refused.
 
 ## Layout
 
@@ -45,9 +105,14 @@ link-update of the remaining links, so they get the new key.
 azure-managed-redis/
   entrypoint/   entrypoint (agent calls it), service and link (route an action to its workflow)
   workflows/    one YAML per action: create, update, delete, read, link, link-update, unlink
-  scripts/      one script per action; lib/context (configuration, the service's instance) and lib/tofu
+  scripts/      one script per action; lib/context (configuration, the service's instance), lib/identity
+                (the scope identities of an entra_id link), lib/links (the service's links, listed
+                from its account) and lib/tofu
   deployment/   OpenTofu: the Azure Managed Redis instance
+  identity/     OpenTofu, read only: a managed identity a scope published, checked in Azure (entra_id links)
+  access/       OpenTofu: the Entra ID access of a scope identity (entra_id links)
   specs/        service-spec.json.tpl, links/connect.json.tpl and requirements/azure (the worker's Azure role)
+  tests/        bats tests of the link scripts, with np and tofu stubbed (`bats azure-managed-redis/tests`)
   publish/      publishes the service as the package np-azure-managed-redis (release workflow only)
   values.yaml   static configuration, optional
 Dockerfile      worker image: worker-bridge + OpenTofu + this service
@@ -67,9 +132,10 @@ The worker's environment, set by the organization when installing (see below):
 | `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID` | client secret, instead | A service principal (`AZURE_*` names work too). Used only when there is no federated token |
 | `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER` | no, but set them beyond a trial | Where the OpenTofu state lives. Without them it stays on the worker's disk and is lost with the pod |
 | `AZURE_TFSTATE_RESOURCE_GROUP` | no | Resource group of that storage account; defaults to `REDIS_RESOURCE_GROUP` |
+| `REDIS_APP_IDENTITY_RESOURCE_GROUP` | for `entra_id` links | Resource group, in the same subscription, where the scopes create the managed identities they publish: the scopes' `IAM.AZURE.RESOURCE_GROUP`. An identity published elsewhere is not granted |
 
 [`values.yaml`](./azure-managed-redis/values.yaml) can pin the resource group and the region; a value there
-wins over the environment.
+wins over the environment (and `app_identity_resource_group`, for `REDIS_APP_IDENTITY_RESOURCE_GROUP`).
 
 ## Install in your organization
 
@@ -107,6 +173,9 @@ module "managed_redis_requirements" {
 
   resource_group_id    = "<the resource group's id>"
   tfstate_container_id = "<the tfstate container's Resource Manager id>" # null without Azure state
+
+  # To offer entra_id links: the resource group where the scopes create their identities.
+  app_identities_resource_group_id = "<its id>" # null when no link uses entra_id
 }
 
 # ── agent ────────────────────────────────────────────────────────────
@@ -127,6 +196,8 @@ module "managed_redis_requirements" {
               { name = "REDIS_RESOURCE_GROUP",          value = "<resource group>" },
               { name = "AZURE_TFSTATE_STORAGE_ACCOUNT", value = "<tfstate account>" },
               { name = "AZURE_TFSTATE_CONTAINER",       value = "<tfstate container>" },
+              # entra_id links: the scopes' IAM.AZURE.RESOURCE_GROUP
+              { name = "REDIS_APP_IDENTITY_RESOURCE_GROUP", value = "<resource group of the scopes' identities>" },
             ]
           }]
         }
@@ -187,7 +258,12 @@ the resource group**, a custom role with exactly these (granting **Contributor**
   to read the access key)
 - `Microsoft.Cache/locations/*/read` (status of the long-running operations)
 
-And `Storage Blob Data Contributor` on the tfstate container, when used.
+The custom role also covers the access policy assignments an `entra_id` link makes on the database
+(`Microsoft.Cache/redisEnterprise/databases/accessPolicyAssignments/*`).
+
+And `Storage Blob Data Contributor` on the tfstate container, when used, and `Reader` on the resource group where
+the scopes create their managed identities, with `app_identities_resource_group_id` (an `entra_id` link reads
+each identity it grants, to check it exists with the published principal id and tags).
 
 ## Local testing
 
@@ -196,6 +272,10 @@ export `ARM_*` (or `AZURE_*`) and `REDIS_RESOURCE_GROUP` in your shell and use `
 which forwards them to the worker. Each push to a pull request also publishes
 `beta/agent-plugins/services/azure-managed-redis:test-<branch>-<sha>` (see [Image tags](#image-tags)) to try the
 change on an agent behind a channel no production workload selects.
+
+The link scripts have [bats](https://github.com/bats-core/bats-core) tests that stub `np` and `tofu`, so
+they reach neither nullplatform nor Azure: `bats azure-managed-redis/tests`. The OpenTofu modules have
+`tofu test` suites (`cd azure-managed-redis/<module> && tofu init -backend=false && tofu test`).
 
 ## Run locally as a package
 

@@ -1,10 +1,60 @@
 #!/bin/bash
-# unlink: nothing to delete in Azure. nullplatform removes the link's variables from the
-# application; the access key it had is the instance's, shared with every link, so it
-# stays valid until the key is regenerated (README, Links).
+# shellcheck source-path=SCRIPTDIR
+# unlink: nullplatform removes the link's variables from the application. Then, by the
+# authentication the link was made with:
+#
+# - access_key: nothing to delete in Azure. The access key the application had is the
+#   instance's, shared with every access_key link, so it stays valid until the key is
+#   regenerated (README, Links).
+# - entra_id: revokes the access policy assignment of each identity the link covers or
+#   granted, unless another active entra_id link of the service still holds or covers it.
 set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
 
-LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
 : "${LINK_ID:?LINK_ID is required}"
-echo "Link $LINK_ID removed: its REDIS_* variables leave the application on its next deployment"
-echo "The shared access key is not revoked; regenerate it in Azure if this application must lose access now"
+
+# Whether the link was an entra_id one. What is revoked is derived again below, from the
+# scopes the link covers, together with the identities stored as granted by it.
+LINK_ATTRIBUTES=$(echo "$CONTEXT" | jq -c '.link.attributes // {}')
+# The authentication, else what an entra_id grant leaves on the link: when in doubt,
+# revoke rather than leave the identity's access behind.
+link_authentication() {
+  echo "$LINK_ATTRIBUTES" | jq -r '.authentication // .redis_auth_mode //
+    (if (.redis_identity // "") != "" or (.redis_identities // []) != [] then "entra_id" else "" end)'
+}
+if [ "$(link_authentication)" = "" ]; then
+  LINK_ATTRIBUTES=$(np link read --id "$LINK_ID" --format json | jq -c '.attributes // {}') ||
+    die "could not read link $LINK_ID"
+fi
+
+if [ "$(link_authentication)" != "entra_id" ]; then
+  echo "Link $LINK_ID removed: its REDIS_* variables leave the application on its next deployment"
+  echo "The shared access key is not revoked; regenerate it in Azure if this application must lose access now"
+  exit 0
+fi
+
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/identity
+source "$SERVICE_PATH/scripts/lib/identity"
+
+# What the link covers now, together with what it stored as granted: a scope may have gone
+# or changed its identity since the last link-update. When the scopes cannot be resolved
+# (the linked scope is gone, for instance), the stored identities are revoked alone.
+LINK_JSON=$(current_link)
+if ! COVERED=$(link_identities "$LINK_JSON" quiet); then
+  warn "could not resolve the scopes link $LINK_ID covers; revoking the identities it stored as granted"
+  COVERED='[]'
+fi
+CANDIDATES=$(jq -nc --argjson covered "$COVERED" --argjson stored "$(stored_identities "$LINK_JSON")" '
+  ($covered | map({name, principal_id, resource_id})) + $stored
+  | group_by(.principal_id)
+  | map(.[0] + {resource_id: (map(.resource_id | select(. != "")) | .[0] // "")})')
+
+if [ "$(echo "$CANDIDATES" | jq 'length')" -eq 0 ]; then
+  echo "Link $LINK_ID removed: it covers no identity, nothing to revoke"
+  exit 0
+fi
+revoke_unless_covered "$CANDIDATES" keep
+echo "Link $LINK_ID removed"

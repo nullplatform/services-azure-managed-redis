@@ -16,6 +16,15 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "required": [],
       "properties": {
+        "authentication": {
+          "type": "string",
+          "title": "Authentication",
+          "description": "How the application signs in. access_key: it gets the instance's access key, shared by every access_key link. entra_id: the managed identities of the scopes the link covers get access (the scopes need IAM.MODE azure) and no secret is handed over. Fixed after linking",
+          "enum": ["access_key", "entra_id"],
+          "default": "access_key",
+          "editableOn": ["create"],
+          "order": 0
+        },
         "redis_host": {
           "type": "string",
           "title": "Host",
@@ -43,15 +52,40 @@
           "editableOn": [],
           "order": 3
         },
+        "redis_auth_mode": {
+          "type": "string",
+          "title": "Authentication",
+          "description": "The link's authentication, for the application: access_key (the password is <SERVICE_SLUG>_REDIS_AUTH) or entra_id (sign in with an Entra ID token of the scope's managed identity, the token's object id as the user). Exported as <SERVICE_SLUG>_REDIS_AUTH_MODE",
+          "export": true,
+          "visibleOn": ["read"],
+          "editableOn": [],
+          "order": 4
+        },
+        "redis_identities": {
+          "type": "array",
+          "title": "Managed identities",
+          "description": "With entra_id authentication: the managed identities this link granted data access, as the scopes it covers publish them. Not exported: kept to know what to revoke on a link update or unlink",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string"},
+              "principal_id": {"type": "string"},
+              "resource_id": {"type": "string"}
+            }
+          },
+          "visibleOn": ["read"],
+          "editableOn": [],
+          "order": 5
+        },
         "redis_auth": {
           "type": "string",
           "title": "Access key",
-          "description": "Access key of the instance, shared by every linked application, exported as the secret <SERVICE_SLUG>_REDIS_AUTH",
+          "description": "With access_key authentication: the access key of the instance, shared by every linked application, exported as the secret <SERVICE_SLUG>_REDIS_AUTH",
           "export": {"type": "environment_variable", "secret": true},
           "secret": true,
           "visibleOn": [],
           "editableOn": [],
-          "order": 4
+          "order": 6
         }
       }
     },

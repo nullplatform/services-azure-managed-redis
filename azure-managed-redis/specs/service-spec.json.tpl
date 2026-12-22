@@ -26,7 +26,6 @@
           "enum": ["Balanced_B0", "Balanced_B1", "Balanced_B3", "Balanced_B5"],
           "default": "Balanced_B0",
           "editableOn": ["create", "update"],
-          "visibleOn": ["create", "update", "read"],
           "order": 1
         },
         "eviction_policy": {
@@ -36,7 +35,6 @@
           "enum": ["VolatileLRU", "VolatileLFU", "VolatileTTL", "VolatileRandom", "AllKeysLRU", "AllKeysLFU", "AllKeysRandom", "NoEviction"],
           "default": "VolatileLRU",
           "editableOn": ["create", "update"],
-          "visibleOn": ["create", "update", "read"],
           "order": 2
         },
         "high_availability_enabled": {
@@ -45,7 +43,6 @@
           "description": "Replicate the data across nodes. Turning it off lowers the cost, for development only. Fixed after creation",
           "default": true,
           "editableOn": ["create"],
-          "visibleOn": ["create", "read"],
           "order": 3
         },
         "clustering_policy": {
@@ -55,7 +52,6 @@
           "enum": ["EnterpriseCluster", "OSSCluster"],
           "default": "EnterpriseCluster",
           "editableOn": ["create"],
-          "visibleOn": ["create", "read"],
           "order": 4
         },
         "redis_name": {
